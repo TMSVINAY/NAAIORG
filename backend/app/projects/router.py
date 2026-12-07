@@ -33,13 +33,16 @@ from ..models import (
     Project,
     ProjectDocument,
     ProjectPhase,
+    PostDeploymentReview,
     Task,
     TaskDependency,
     TaskDeliverable,
     TaskExecution,
+    Ticket,
     now_ms,
 )
 from ..orchestrator.stages import STAGES, recompute_progress, stage_tasks
+from ..tickets.service import ensure_default_organisation, maintenance_status, ticket_counts
 from .actions import available_actions
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
@@ -108,11 +111,14 @@ def _stage_counts(db: Session, pid: str) -> list[dict[str, Any]]:
 
 
 def _serialize(db: Session, p: Project, detail: bool = False) -> dict[str, Any]:
+    tickets = db.query(Ticket).filter_by(project_id=p.id).all()
+    review = db.query(PostDeploymentReview).filter_by(project_id=p.id).first()
     d = {
         "id": p.id, "name": p.name, "slug": p.slug, "description": p.description,
         "priority": p.priority, "status": p.status,
         "effective_status": "paused" if p.paused_at else p.status,
         "paused": bool(p.paused_at),
+        "organisation_id": p.organisation_id,
         "requirement_doc_path": p.requirement_doc_path,
         "workspace_path": p.workspace_path,
         "progress_pct": p.progress_pct,
@@ -120,6 +126,17 @@ def _serialize(db: Session, p: Project, detail: bool = False) -> dict[str, Any]:
         "phase_started_at": p.phase_started_at,
         "current_stage": p.status,
         "is_terminal": p.status in {"completed", "failed", "cancelled"},
+        # Post-deployment indicators are deliberately separate from status:
+        # a completed project stays completed while tickets are in flight.
+        "post_deployment": {
+            "available": p.status == "completed",
+            "review_status": review.status if review else "pending",
+            "deployment_status": review.deployment_status if review else "unknown",
+            "deployment_url": review.deployment_url if review else None,
+            "production_version": review.production_version if review else None,
+            "maintenance_status": maintenance_status(tickets),
+            "ticket_counts": ticket_counts(db, p.id, tickets),
+        },
         # Server-derived action policy; the UI uses the identical rules and
         # refreshes whenever project status changes.
         "available_actions": available_actions(db, p),
@@ -220,6 +237,7 @@ def create_project(payload: ProjectCreate, db: Session = Depends(get_db)):
         name=name, slug=slug, description=payload.description,
         priority=payload.priority or "medium", status="awaiting_requirements",
         requirement_doc_path=payload.requirement_doc_path,
+        organisation_id=ensure_default_organisation(db).id,
         workspace_path=str(workspace),
         github_repo_url=repo_meta["repository_url"] if repo_meta else repo_url,
         github_repo_owner=repo_meta.get("repository_owner") if repo_meta else None,

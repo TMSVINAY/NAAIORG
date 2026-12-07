@@ -221,6 +221,14 @@ def _ensure_stall_columns() -> None:
             conn.exec_driver_sql("ALTER TABLE projects ADD COLUMN stall_first_seen_at INTEGER")
 
 
+def _ensure_post_deployment_columns() -> None:
+    """Additive upgrade for post-deployment ticketing scope."""
+    with engine.begin() as conn:
+        project_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(projects)").fetchall()}
+        if project_cols and "organisation_id" not in project_cols:
+            conn.exec_driver_sql("ALTER TABLE projects ADD COLUMN organisation_id VARCHAR(40)")
+
+
 def init_db() -> None:
     from . import models  # noqa: F401  (register tables)
 
@@ -231,4 +239,5 @@ def init_db() -> None:
     _ensure_sprint1_columns()
     _ensure_git_columns()
     _ensure_stall_columns()
+    _ensure_post_deployment_columns()
     _normalise_autonomous_state()

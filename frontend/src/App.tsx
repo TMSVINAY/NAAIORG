@@ -19,6 +19,7 @@ const Agents = lazy(() => import("./pages/Agents"));
 const ModelConfig = lazy(() => import("./pages/ModelConfig"));
 const Workflow = lazy(() => import("./pages/Workflow"));
 const Reports = lazy(() => import("./pages/Reports"));
+const PostDeployment = lazy(() => import("./pages/PostDeployment"));
 const Settings = lazy(() => import("./pages/Settings"));
 const DiscussionCentre = lazy(() => import("./pages/Collaboration").then((m) => ({ default: m.DiscussionCentre })));
 const DecisionCentre = lazy(() => import("./pages/Collaboration").then((m) => ({ default: m.DecisionCentre })));
@@ -89,6 +90,7 @@ export default function App() {
             <Route path="/tasks" element={<TasksCentre />} />
             <Route path="/workflow" element={<Workflow />} />
             <Route path="/reports" element={<Reports />} />
+            <Route path="/post-deployment" element={<PostDeployment />} />
             <Route path="/documentation" element={<DocumentationCentre />} />
             <Route path="/notifications" element={<NotificationCentre />} />
             <Route path="/models" element={<ModelConfig />} />

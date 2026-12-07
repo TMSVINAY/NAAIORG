@@ -20,6 +20,8 @@ import {
   StatusBadge, Tabs,
 } from "../components/ui";
 import { AgentCard, DecisionCard, FileList as DomainFileList, ProjectActions } from "../components/cards";
+import { ProjectPostDeploymentPanel } from "../components/postDeployment";
+import { UiReferencePanel } from "../components/uiReferences";
 import { TaskDrawer } from "../components/TaskDrawer";
 import { isProjectReadOnly } from "../utils/projectActions.js";
 
@@ -29,6 +31,7 @@ const TABS = [
   { key: "phases", label: "Phases" },
   { key: "repository", label: "Repository" },
   { key: "deployment", label: "Deployment" },
+  { key: "post-deployment", label: "Post-deployment" },
   { key: "architecture", label: "Architecture" },
   { key: "discussion", label: "Discussion" },
   { key: "tasks", label: "Tasks" },
@@ -56,11 +59,17 @@ export default function ProjectDetail() {
   const agents = useLive(["agents"], () => getAgents().catch(() => []), 15000);
   const github = useLive(["project-github", id], () => getProjectGitHub(id).catch(() => null), 15000);
 
-  const [tab, setTab] = useState(location.hash === "#discussion" ? "discussion" : "overview");
+  const [tab, setTab] = useState(
+    location.hash === "#discussion" ? "discussion"
+      : location.hash === "#post-deployment" ? "post-deployment" : "overview",
+  );
   const [selectedTask, setSelectedTask] = useState<any>(null);
   const [preview, setPreview] = useState<string | null>(null);
 
-  useEffect(() => { if (location.hash === "#discussion") setTab("discussion"); }, [location.hash]);
+  useEffect(() => {
+    if (location.hash === "#discussion") setTab("discussion");
+    else if (location.hash === "#post-deployment") setTab("post-deployment");
+  }, [location.hash]);
 
   const p = project.data as any;
   if (project.isLoading && !p) return <LoadingState rows={10} />;
@@ -112,7 +121,15 @@ export default function ProjectDetail() {
 
       <PageHeader eyebrow={`Project / ${p.slug || "workspace"}`} title={p.name}
         description={<span className="break-all font-mono text-[11px]">{p.workspace_path || p.slug}</span>}
-        actions={<><StatusBadge status={status} /><ProjectActions project={p} onChanged={() => project.refetch()} /></>} />
+        actions={<>
+          <StatusBadge status={status} />
+          {p.status === "completed" ? (
+            <Button size="sm" variant="signal" onClick={() => setTab("post-deployment")}>
+              <CheckCircle2 size={13} /> Review project
+            </Button>
+          ) : null}
+          <ProjectActions project={p} onChanged={() => project.refetch()} />
+        </>} />
 
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <Card className="p-4">
@@ -147,6 +164,28 @@ export default function ProjectDetail() {
           <p className="mt-3 text-[10.5px] leading-relaxed text-faint">{fmtTime(p.created_at)} created</p>
         </Card>
       </div>
+
+      {p.status === "completed" ? (
+        <Card className="p-4">
+          <div className="flex flex-wrap items-center gap-3">
+            <CheckCircle2 size={16} className="text-forest" />
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <strong className="text-[12px]">Post-deployment review</strong>
+                <StatusBadge status={p.post_deployment?.review_status || "pending"} />
+                <StatusBadge status={p.post_deployment?.deployment_status || "unknown"} />
+                <StatusBadge status={p.post_deployment?.maintenance_status || "clear"} />
+                <Badge tone="neutral">{p.post_deployment?.ticket_counts?.total ?? 0} tickets</Badge>
+              </div>
+              <p className="mt-1 text-[11px] leading-relaxed text-muted">
+                Deployment: {p.post_deployment?.deployment_url || "no URL recorded"} · version {p.post_deployment?.production_version || "unversioned"}.
+                The project record remains Completed while maintenance is tracked independently.
+              </p>
+            </div>
+            <Button size="sm" variant="outline" onClick={() => setTab("post-deployment")}>Open review &amp; tickets</Button>
+          </div>
+        </Card>
+      ) : null}
 
       <Tabs ariaLabel="Project sections" active={tab} onChange={setTab}
         tabs={TABS.map((t) => ({
@@ -362,6 +401,10 @@ export default function ProjectDetail() {
 
       {tab === "deployment" ? <DeploymentPanel projectId={id} /> : null}
 
+      {tab === "post-deployment" ? (
+        <ProjectPostDeploymentPanel projectId={id} project={p} onOpenTab={setTab} />
+      ) : null}
+
       {tab === "architecture" ? (
         <Card>
           <CardHeader eyebrow="Design" title="Architecture artefacts" />
@@ -428,6 +471,9 @@ export default function ProjectDetail() {
               <DomainFileList items={workspaceDocs.map((x: any) => ({ id: x.id, title: x.title, kind: x.kind, path: x.path }))} onPreview={setPreview} />
             </div>
           </Card>
+          <div className="lg:col-span-2">
+            <UiReferencePanel projectId={id} />
+          </div>
         </div>
       ) : null}
 

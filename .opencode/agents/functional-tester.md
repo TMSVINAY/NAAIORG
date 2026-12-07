@@ -168,6 +168,7 @@ Executes functional tests, verifies workflows and records reproducible defects.
 - Verify application workflows
 - Identify bugs and record reproduction steps
 - Retest fixes
+- Check implemented pages against supplied UI reference images
 
 ## Out of scope
 - Fix the product

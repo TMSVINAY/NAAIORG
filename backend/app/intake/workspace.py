@@ -30,6 +30,18 @@ You are one agent; the orchestrator assigns you tasks; the CEO (human) approves 
   QUESTIONS. Never claim a test passed unless you ran it. Never read `.env`.
 - End every task with the exact `=== TASK REPORT ===` block required by your agent definition.
 
+## UI reference images (mandatory)
+- Screenshots, UI mockups, wireframes, diagrams and design-reference images in `requirements/`
+  are **requirements**, not decorative attachments. Never ignore them.
+- Before UI implementation, produce the UI Reference Inventory, Image-to-Page Mapping, Page
+  Structure, Component Inventory, Design System, Interaction and Responsive Behaviour specs.
+  Keep them in `design/` and preserve the original images unchanged.
+- Reproduce the referenced layout and visual style; do not replace detailed references with a
+  generic template. Validate the implementation against the original images.
+- If an image conflicts with written requirements, record the conflict and resolve it using the
+  documented requirement or an explicit, recorded assumption.
+- QA compares implemented screens with the references and reports visual deviations with screenshots.
+
 ## Folders
 - `requirements/` — original CEO documents + extracted text (+ `srs-draft.md`, `srs.md`)
 - `product-management/` — scope, roadmap

@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -19,7 +20,14 @@ from ..models import (GitHubActivity, Project, ProjectDocument, ProjectPhase,
                       Requirement, RequirementCoverage, new_id, now_ms)
 from ..orchestrator.stages import create_stage_tasks
 from ..projects.actions import can_pause_project, can_resume_project
-from .extract import SUPPORTED_EXTS, extract_text
+from .extract import IMAGE_EXTS, SUPPORTED_EXTS, extract_text
+from .ui_references import (
+    extract_embedded_images,
+    reference_payload,
+    save_uploaded_image,
+    scan_workspace_references,
+    sync_references,
+)
 from .workspace import allowed_roots, is_within, validate_target_directory
 
 router = APIRouter(tags=["intake"])
@@ -226,6 +234,7 @@ async def upload_documents(project_id: str, files: list[UploadFile] = File(...),
     ext_dir.mkdir(parents=True, exist_ok=True)
 
     results = []
+    reference_items: list[dict] = []
     for f in files:
         name = _safe_name(f.filename or "document")
         raw = await f.read()
@@ -238,31 +247,51 @@ async def upload_documents(project_id: str, files: list[UploadFile] = File(...),
         if ext and ext not in SUPPORTED_EXTS:
             warnings.append(f"unsupported type '{ext}'; stored without extraction")
 
-        target = req_dir / name
-        # avoid clobbering an existing requirement with the same name
-        if target.exists():
-            stem, suffix = target.stem, target.suffix
-            n = 2
-            while target.exists():
-                target = req_dir / f"{stem}-{n}{suffix}"
-                n += 1
-        target.write_bytes(raw)
+        if ext in IMAGE_EXTS:
+            # Screenshots, mockups and wireframes are mandatory UI references:
+            # preserve the original under requirements/images/ and register it.
+            ref = save_uploaded_image(name, raw, ws)
+            reference_items.append(ref)
+            target = ws / ref["path"]
+            text = ""
+            kind = "ui_reference"
+            processing = "stored"
+            warnings.append("image preserved as a UI reference; no OCR text extraction performed")
+        else:
+            target = req_dir / name
+            # avoid clobbering an existing requirement with the same name
+            if target.exists():
+                stem, suffix = target.stem, target.suffix
+                n = 2
+                while target.exists():
+                    target = req_dir / f"{stem}-{n}{suffix}"
+                    n += 1
+            target.write_bytes(raw)
 
-        text, extract_warnings = extract_text(target, raw)
-        warnings.extend(extract_warnings)
-        sidecar = ext_dir / (target.stem + ".txt")
-        sidecar.write_text(text, encoding="utf-8", newline="\n")
+            text, extract_warnings = extract_text(target, raw)
+            warnings.extend(extract_warnings)
+            # Pull embedded screenshots/mockups out of DOCX/PDF documents so the
+            # UI/UX, frontend and QA agents can analyse the originals.
+            reference_items.extend(extract_embedded_images(target.name, raw, ws))
+            kind = KIND_MAP.get(ext, "requirement" if ext in SUPPORTED_EXTS else "other")
+            processing = "extracted" if text else ("stored" if not extract_warnings else "warning")
+
+        sidecar_path = None
+        if text:
+            sidecar = ext_dir / (target.stem + ".txt")
+            sidecar.write_text(text, encoding="utf-8", newline="\n")
+            sidecar_path = str(sidecar.relative_to(ws))
 
         digest = hashlib.sha256(raw).hexdigest()[:32]
         doc = ProjectDocument(
             id=new_id("doc"), project_id=project.id,
-            kind=KIND_MAP.get(ext, "requirement" if ext in SUPPORTED_EXTS else "other"),
-            title=target.name, path=str(target.relative_to(ws)),
+            kind=kind,
+            title=target.name, path=target.relative_to(ws).as_posix(),
             checksum=digest, status="draft", version=1,
             original_filename=f.filename or target.name,
             file_type=ext.lstrip('.') or 'unknown',
-            extracted_text_path=str(sidecar.relative_to(ws)),
-            processing_status="extracted" if text else ("stored" if not extract_warnings else "warning"),
+            extracted_text_path=sidecar_path,
+            processing_status=processing,
         )
         db.add(doc)
         db.commit()
@@ -273,6 +302,15 @@ async def upload_documents(project_id: str, files: list[UploadFile] = File(...),
             "path": doc.path, "bytes": len(raw), "extracted_chars": len(text),
             "preview": text[:800], "warnings": warnings,
         })
+
+    if reference_items:
+        sync_references(ws, reference_items)
+        emit(db, "ui.references.detected",
+             f"{len(reference_items)} UI reference image(s) captured for analysis",
+             project_id=project.id,
+             payload={"count": len(reference_items),
+                      "paths": [r["path"] for r in reference_items][:50]},
+             commit=True)
     # mark project requirement processing
     has_text = any(r.get("ok") and (r.get("extracted_chars") or 0) > 0 for r in results)
     project.requirement_doc_name = next((r.get("filename") for r in results if r.get("ok")), project.requirement_doc_name)
@@ -280,7 +318,8 @@ async def upload_documents(project_id: str, files: list[UploadFile] = File(...),
     db.commit()
     audit(db, "documents.uploaded", entity_type="project", entity_id=project.id,
           after={"count": sum(1 for r in results if r.get("ok"))}, commit=True)
-    return {"project_id": project.id, "results": results}
+    return {"project_id": project.id, "results": results,
+            "ui_references": [r["path"] for r in reference_items]}
 
 
 @router.get("/api/projects/{project_id}/documents")
@@ -655,6 +694,45 @@ def resume_project(project_id: str, db: Session = Depends(get_db)):
     emit(db, "project.resumed", f"Project resumed: {project.name}", project_id=project.id,
          commit=True)
     return {"paused": False, "project_id": project_id}
+
+
+@router.get("/api/projects/{project_id}/ui-references")
+def list_ui_references(project_id: str, db: Session = Depends(get_db)):
+    """UI reference images, inventory and image-to-page mapping for a project."""
+    project = db.query(Project).filter_by(id=project_id).first()
+    if not project or not project.workspace_path:
+        raise HTTPException(404, "project not found")
+    return reference_payload(Path(project.workspace_path))
+
+
+@router.post("/api/projects/{project_id}/ui-references/rescan")
+def rescan_ui_references(project_id: str, db: Session = Depends(get_db)):
+    """Rescan the workspace for reference images and refresh the inventory."""
+    project = db.query(Project).filter_by(id=project_id).first()
+    if not project or not project.workspace_path:
+        raise HTTPException(404, "project not found")
+    ws = Path(project.workspace_path)
+    items = scan_workspace_references(ws)
+    data = sync_references(ws, items)
+    emit(db, "ui.references.rescanned",
+         f"UI reference scan found {len(data.get('references', []))} image(s)",
+         project_id=project_id, payload={"count": len(data.get("references", []))}, commit=True)
+    return reference_payload(ws)
+
+
+@router.get("/api/projects/{project_id}/ui-reference-file")
+def ui_reference_file(project_id: str, path: str, db: Session = Depends(get_db)):
+    """Serve a preserved UI reference image (workspace-path validated)."""
+    project = db.query(Project).filter_by(id=project_id).first()
+    if not project or not project.workspace_path:
+        raise HTTPException(404, "project not found")
+    ws = Path(project.workspace_path).resolve()
+    target = (ws / path).resolve()
+    if not is_within(ws / "requirements", target) or target.suffix.lower() not in IMAGE_EXTS:
+        raise HTTPException(403, "not a UI reference image inside requirements/")
+    if not target.is_file():
+        raise HTTPException(404, "reference image not found")
+    return FileResponse(target)
 
 
 @router.get("/api/projects/{project_id}/document-content")

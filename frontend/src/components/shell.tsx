@@ -3,7 +3,7 @@ import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
 import * as Dialog from "@radix-ui/react-dialog";
 import {
   BookOpen, Cpu, FileBarChart, FolderKanban, Gavel, GitBranch, LayoutDashboard,
-  ListTodo, LogOut, MessagesSquare, Moon, Network, PanelLeftClose, PanelLeftOpen, Plus, Search, Settings2, Sun, UsersRound, Command as CommandIcon,
+  ListTodo, LogOut, MessagesSquare, Moon, Network, PanelLeftClose, PanelLeftOpen, Plus, Search, Settings2, Sun, UsersRound, Command as CommandIcon, ClipboardCheck,
 } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { getProjects } from "../lib/api";
@@ -28,6 +28,7 @@ const NAV: { group?: string; items: NavItem[] }[] = [
   ] },
   { group: "Delivery", items: [
     { to: "/reports", label: "Reports", icon: FileBarChart },
+    { to: "/post-deployment", label: "Post-deployment", icon: ClipboardCheck },
     { to: "/documentation", label: "Documentation", icon: BookOpen },
   ] },
   { group: "System", items: [
@@ -43,6 +44,7 @@ const BREADCRUMBS: Record<string, string> = {
   reports: "Reports", settings: "Settings", models: "Models", discussion: "Discussion",
   decisions: "Decision centre", tasks: "Tasks", notifications: "Notifications",
   documentation: "Documentation", "new-project": "New project",
+  "post-deployment": "Post-deployment",
 };
 
 /* ---------------------------------------------------------------- palette */

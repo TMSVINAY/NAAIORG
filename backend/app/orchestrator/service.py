@@ -41,6 +41,7 @@ from ..notifications.service import notify_major
 from ..opencode.client import OpenCodeClient
 from ..org.catalog import AGENT_BY_KEY
 from ..tasks.engine import claim_execution, complete_execution, fail_execution, ready_tasks
+from ..tickets.service import active_ticket_project_ids, on_task_completed
 from .prompts import build_task_packet
 from .pubsub import bus  # noqa: F401  (re-exported)
 from .report import (
@@ -1111,6 +1112,17 @@ def _dispatch() -> None:
         projects = (db.query(Project)
                     .filter(Project.status.in_(list(LIVE_STATUSES)))
                     .filter(Project.paused_at.is_(None)).all())
+        # Completed projects stay completed. Their post-deployment tickets run
+        # an incremental workflow, so they are eligible for dispatch while they
+        # have at least one active ticket.
+        active_ticket_projects = active_ticket_project_ids(db)
+        if active_ticket_projects:
+            completed = (db.query(Project)
+                         .filter(Project.status == "completed")
+                         .filter(Project.id.in_(active_ticket_projects))
+                         .filter(Project.paused_at.is_(None)).all())
+            known = {p.id for p in projects}
+            projects.extend(p for p in completed if p.id not in known)
         if not projects:
             return
 
@@ -1511,6 +1523,12 @@ def _complete(db: Session, task: Task, agent: Agent, exe: TaskExecution,
     # honor OPEN QUESTIONS emitted even on DONE
     if report.open_questions:
         _record_questions(db, task, agent, report.open_questions, session_id)
+
+    # Post-deployment tickets advance independently of the project workflow.
+    try:
+        on_task_completed(db, task)
+    except Exception as exc:  # noqa: BLE001 — ticket bookkeeping must not fail the task
+        log.warning("post-deployment ticket hook failed for %s: %s", task.task_key, exc)
 
 
 def _needs_clarification(db: Session, task: Task, agent: Agent, exe: TaskExecution,
