@@ -1,0 +1,53 @@
+# Local environment / secrets
+.env
+data/secrets.key
+data/bootstrap-ceo-password.txt
+data/*.db
+data/*.db-*
+data/backups/
+
+# Runtime data / debug artifacts
+data/*.py
+data/*.json
+data/*.key
+data/*.log
+workspace/
+.cloud-attachments/
+.freebuff/
+
+# Python
+.venv/
+backend/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+backend/htmlcov/
+backend/.coverage
+backend/.mypy_cache/
+backend/.ruff_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/coverage/
+frontend/*.log
+
+# Temporary databases used by Alembic checks
+.alembic*.db
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs / temp
+*.log
+tmp/
+temp/
+.cache/

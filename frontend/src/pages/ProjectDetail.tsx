@@ -1,0 +1,850 @@
+import { useEffect, useState } from "react";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
+import {
+  Activity, AlertTriangle, Boxes, CheckCircle2, Code2, FileText,
+  Github, Lock, MessageSquare, Play, RefreshCw, Square,
+} from "lucide-react";
+import { toast } from "sonner";
+import {
+  escalateStaleQuestions, getActivity, getAgents,   getDeliverables, getDeploymentFile,
+  getRequirements, getRequirementCoverage,
+  getDeploymentLogs, getDiscussion, getDocumentContent, getDocuments, getProject, getProjectDeployment,
+  getProjectGitHub, getProjectTasks, getTask, resolveDecision, runDeploymentAction,
+  getProjectBranches, fetchProjectBranches, switchProjectBranch, createProjectBranch, getProjectGitStatus,
+} from "../lib/api";
+import { useLive } from "../lib/queries";
+import { fmtTime, timeAgo } from "../lib/utils";
+import {
+  AvatarGroup, Badge, Button, Card, CardHeader, CheckMark, DataTable, Drawer,
+  EmptyState, ErrorState, KV, LoadingState, PageHeader, ProgressBar, SearchBar,
+  StatusBadge, Tabs,
+} from "../components/ui";
+import { AgentCard, DecisionCard, FileList as DomainFileList, ProjectActions } from "../components/cards";
+import { TaskDrawer } from "../components/TaskDrawer";
+import { isProjectReadOnly } from "../utils/projectActions.js";
+
+const TABS = [
+  { key: "overview", label: "Overview" },
+  { key: "requirements", label: "Requirements" },
+  { key: "phases", label: "Phases" },
+  { key: "repository", label: "Repository" },
+  { key: "deployment", label: "Deployment" },
+  { key: "architecture", label: "Architecture" },
+  { key: "discussion", label: "Discussion" },
+  { key: "tasks", label: "Tasks" },
+  { key: "agents", label: "Agents" },
+  { key: "api", label: "API" },
+  { key: "database", label: "Database" },
+  { key: "testing", label: "Testing" },
+  { key: "security", label: "Security" },
+  { key: "files", label: "Files" },
+  { key: "history", label: "History" },
+];
+
+export default function ProjectDetail() {
+  const { id = "" } = useParams();
+  const location = useLocation();
+  const nav = useNavigate();
+  const project = useLive(["project", id], () => getProject(id), 4000);
+  const tasks = useLive(["project-tasks", id], () => getProjectTasks(id).catch(() => []), 5000);
+  const docs = useLive(["project-docs", id], () => getDocuments(id).catch(() => []), 8000);
+  const deliverables = useLive(["project-deliverables", id], () => getDeliverables(id).catch(() => ({ deliverables: [], documents: [] })), 8000);
+  const requirements = useLive(["project-requirements", id], () => getRequirements(id).catch(() => ({ requirements: [], count: 0 })), 8000);
+  const reqCoverage = useLive(["project-req-coverage", id], () => getRequirementCoverage(id).catch(() => ({ total_requirements: 0, covered: 0, coverage_pct: 0, by_status: {} })), 8000);
+  const activity = useLive(["project-activity", id], () => getActivity({ project_id: id, limit: 80 }).catch(() => []), 5000);
+  const discussion = useLive(["project-discussion", id], () => getDiscussion(id).catch(() => null), 5000);
+  const agents = useLive(["agents"], () => getAgents().catch(() => []), 15000);
+  const github = useLive(["project-github", id], () => getProjectGitHub(id).catch(() => null), 15000);
+
+  const [tab, setTab] = useState(location.hash === "#discussion" ? "discussion" : "overview");
+  const [selectedTask, setSelectedTask] = useState<any>(null);
+  const [preview, setPreview] = useState<string | null>(null);
+
+  useEffect(() => { if (location.hash === "#discussion") setTab("discussion"); }, [location.hash]);
+
+  const p = project.data as any;
+  if (project.isLoading && !p) return <LoadingState rows={10} />;
+  if (project.error && !p) return <ErrorState message={(project.error as Error).message} onRetry={() => project.refetch()} />;
+  if (!p) return <EmptyState title="Project not found" action={<Button onClick={() => nav("/projects")}>Back to projects</Button>} />;
+
+  const status = p.effective_status || p.status;
+  const readOnly = isProjectReadOnly(p);
+  const agentList: any[] = agents.data || [];
+  const agentById = Object.fromEntries(agentList.map((a) => [a.id, a]));
+  const d = (discussion.data || {}) as any;
+  const assigned = agentList.filter((a) => (d.participants || []).some((x: any) => x.id === a.id));
+  const files: any[] = deliverables.data?.deliverables || [];
+  const workspaceDocs: any[] = deliverables.data?.documents || [];
+  const byKind = (kind: string) => files.filter((f) => f.kind === kind);
+  const stages: any[] = p.stages || [];
+
+  async function publish(decisionId: string, selected: string) {
+    try {
+      await resolveDecision(decisionId, {
+        selected_decision: selected, rationale: "CTO final decision", alternatives: [],
+        risk_assessment: {}, instructions: "Proceed with the selected approach.",
+      });
+      toast.success("Decision published");
+      discussion.refetch();
+    } catch (e: any) { toast.error(e.message); }
+  }
+
+  async function escalate() {
+    try {
+      const r: any = await escalateStaleQuestions();
+      toast.success(`Escalated ${r?.created ?? 0} question(s)`);
+      discussion.refetch();
+    } catch (e: any) { toast.error(e.message); }
+  }
+
+  return (
+    <div className="space-y-5">
+      {readOnly ? (
+        <div className="flex flex-wrap items-center gap-3 border border-forest/40 bg-forest-soft px-4 py-3 text-forest">
+          <CheckCircle2 size={16} />
+          <div className="min-w-0 flex-1">
+            <strong className="block text-[12px]">Delivery record closed</strong>
+            <span className="text-[11px] text-muted">Execution history is read-only and retained for audit. Only an explicit delete removes it.</span>
+          </div>
+          <Badge tone="ok">{p.progress_pct}% complete</Badge>
+        </div>
+      ) : null}
+
+      <PageHeader eyebrow={`Project / ${p.slug || "workspace"}`} title={p.name}
+        description={<span className="break-all font-mono text-[11px]">{p.workspace_path || p.slug}</span>}
+        actions={<><StatusBadge status={status} /><ProjectActions project={p} onChanged={() => project.refetch()} /></>} />
+
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <Card className="p-4">
+          <div className="eyebrow">Progress</div>
+          <div className="mt-2 font-mono text-[26px] leading-none">{p.progress_pct ?? 0}%</div>
+          <div className="mt-3"><ProgressBar value={p.progress_pct} /></div>
+          <p className="mt-2 text-[10.5px] text-faint">
+            {p.tasks_completed || 0}/{p.tasks_total || 0} tasks · {p.tasks_failed || 0} failed · {p.tasks_blocked || 0} blocked
+          </p>
+        </Card>
+        <Card className="p-4">
+          <div className="eyebrow">Current stage</div>
+          <div className="mt-2 truncate text-[14px] font-semibold">
+            {stages.find((s) => s.completed < s.total)?.label || (readOnly ? "Completed" : "Not started")}
+          </div>
+          <div className="mt-4 flex gap-1">
+            {stages.map((s) => (
+              <span key={s.key} title={`${s.label}: ${s.completed}/${s.total}`}
+                className={`h-1.5 flex-1 ${s.completed === s.total && s.total > 0 ? "bg-forest" : "bg-inset"}`} />
+            ))}
+            {!stages.length ? <span className="h-1.5 flex-1 bg-inset" /> : null}
+          </div>
+        </Card>
+        <Card className="p-4">
+          <div className="eyebrow">Participating agents</div>
+          <div className="mt-3"><AvatarGroup items={assigned} max={7} /></div>
+          <p className="mt-3 text-[10.5px] text-faint">{assigned.length || 0} agents in the shared room</p>
+        </Card>
+        <Card className="p-4">
+          <div className="eyebrow">Last activity</div>
+          <div className="mt-2 text-[14px] font-semibold">{timeAgo(p.updated_at)}</div>
+          <p className="mt-3 text-[10.5px] leading-relaxed text-faint">{fmtTime(p.created_at)} created</p>
+        </Card>
+      </div>
+
+      <Tabs ariaLabel="Project sections" active={tab} onChange={setTab}
+        tabs={TABS.map((t) => ({
+          ...t,
+          label: t.key === "tasks" ? `Tasks (${(tasks.data || []).length})`
+            : t.key === "discussion" ? `Discussion (${(d.decisions || []).length})` : t.label,
+        }))} />
+
+      {tab === "overview" ? (
+        <div className="grid gap-4 lg:grid-cols-2">
+          <Card>
+            <CardHeader eyebrow="Record" title="Project parameters" />
+            <div className="p-4">
+              <KV columns={2} rows={[
+                ["Repository", p.github_repo_url ? <a className="text-sky hover:underline" href={p.github_repo_url} target="_blank" rel="noreferrer">{p.github_repo_owner}/{p.github_repo_name}</a> : "—"],
+                ["Repo status", <StatusBadge status={p.github_connection_status || "unknown"} />],
+                ["Stage", <StatusBadge status={status} />],
+                ["Priority", p.priority || "—"],
+                ["Documents", p.documents ?? 0],
+                ["Deliverables", p.deliverables ?? 0],
+                ["Created", fmtTime(p.created_at)],
+                ["Updated", fmtTime(p.updated_at)],
+              ]} />
+              {p.description ? <p className="mt-4 border-t border-line pt-3 text-[11.5px] leading-relaxed text-muted">{p.description}</p> : null}
+            </div>
+          </Card>
+          <Card>
+            <CardHeader eyebrow="Telemetry" title="Recent activity" />
+            <div className="p-4"><ActivityList items={(activity.data || []).slice(0, 12)} /></div>
+          </Card>
+        </div>
+      ) : null}
+
+      {tab === "requirements" ? (
+        <>
+        <div className="grid gap-4 lg:grid-cols-2">
+          <Card>
+            <CardHeader eyebrow="Intake" title="Requirement documents" />
+            <div className="p-4">
+              {(docs.data || []).length ? (docs.data || []).map((doc: any) => (
+                <div key={doc.id} className="flex items-start gap-2 border-b border-line py-2 last:border-0">
+                  <button onClick={() => setPreview(doc.path)} className="flex min-w-0 flex-1 items-center gap-2 text-left text-[11.5px] hover:text-signal">
+                    <FileText size={13} className="shrink-0 text-faint" />
+                    <span className="truncate">{doc.original_filename || doc.title || doc.path}</span>
+                  </button>
+                  <span className="shrink-0 font-mono text-[10px] text-faint">
+                    {doc.file_type || ""}{doc.bytes ? ` · ${(doc.bytes / 1024).toFixed(1)} KB` : ""}
+                  </span>
+                  <StatusBadge status={doc.processing_status || "stored"} />
+                </div>
+              )) : <EmptyState title="No requirement documents" />}
+              <div className="mt-4 border-t border-line pt-3">
+                <KV rows={[
+                  ["Processing status", <StatusBadge status={p.requirement_processing_status || "pending"} />],
+                  ["Primary document", p.requirement_doc_name || "—"],
+                ]} />
+              </div>
+            </div>
+          </Card>
+          <Card>
+            <CardHeader eyebrow="Extraction" title="Requirements summary" />
+            <div className="space-y-3 p-4">
+              {p.requirement_summary
+                ? <pre className="doc-view max-h-[320px]">{p.requirement_summary}</pre>
+                : <EmptyState title="No extracted summary yet" hint="Appears once the requirement document is processed." />}
+              <DomainFileList items={[...byKind("prd"), ...byKind("requirement"), ...byKind("frd"), ...byKind("user_stories")]} onPreview={setPreview} />
+            </div>
+          </Card>
+        </div>
+        <Card>
+          <CardHeader eyebrow="Traceability" title="Requirement registry & coverage"
+            subtitle="Requirements extracted at intake and linked to completed task deliverables." />
+          <div className="p-4">
+            {(() => {
+              const r: any = requirements.data || {};
+              const c: any = reqCoverage.data || {};
+              const list: any[] = r.requirements || [];
+              return (
+                <div className="space-y-4">
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <div className="border border-line bg-paper p-3">
+                      <div className="eyebrow">Requirements</div>
+                      <div className="mt-1 font-mono text-[20px]">{c.total_requirements ?? list.length}</div>
+                    </div>
+                    <div className="border border-line bg-paper p-3">
+                      <div className="eyebrow">Covered</div>
+                      <div className="mt-1 font-mono text-[20px]">{c.covered ?? 0}</div>
+                    </div>
+                    <div className="border border-line bg-paper p-3">
+                      <div className="eyebrow">Coverage</div>
+                      <div className="mt-1 font-mono text-[20px]">{c.coverage_pct ?? 0}%</div>
+                    </div>
+                  </div>
+                  {list.length ? (
+                    <div className="divide-y divide-line">
+                      {list.map((req: any) => {
+                        const cov: any[] = req.coverage || [];
+                        const isCovered = cov.some((x) => x.status === "covered" || x.status === "verified");
+                        return (
+                          <div key={req.id} className="flex flex-wrap items-start gap-3 py-2.5">
+                            <span className="font-mono text-[11px] text-faint">{req.req_key}</span>
+                            <div className="min-w-0 flex-1">
+                              <div className="text-[12px] font-medium">{req.title}</div>
+                              <div className="mt-0.5 text-[10.5px] text-muted">
+                                {req.category} · {req.priority}
+                                {cov.length ? ` · ${cov.map((x: any) => x.task_id || "?").join(", ")}` : ""}
+                              </div>
+                            </div>
+                            <span className={`font-mono text-[10.5px] ${isCovered ? "text-forest" : "text-amber"}`}>
+                              {isCovered ? "covered" : "pending"}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : <EmptyState title="No requirements tracked yet" hint="Requirements appear after a document is submitted." />}
+                </div>
+              );
+            })()}
+          </div>
+        </Card>
+        </>
+      ) : null}
+
+      {tab === "phases" ? (
+        <Card>
+          <CardHeader eyebrow="Plan" title="Phase progress" subtitle="Extracted from the requirement document and tracked as the organisation executes." />
+          <div className="divide-y divide-line">
+            {(p.phases || []).length ? (p.phases || []).map((ph: any) => (
+              <div key={ph.id || ph.phase_number} className="p-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <strong className="text-[12.5px]">Phase {ph.phase_number} · {ph.name}</strong>
+                    <p className="mt-0.5 text-[11px] text-muted">{ph.description || "No description"}</p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <StatusBadge status={ph.status || "planned"} />
+                    <span className="font-mono text-[11px] text-faint">{ph.progress_pct || 0}%</span>
+                  </div>
+                </div>
+                <div className="mt-3"><ProgressBar value={ph.progress_pct || 0} /></div>
+                <div className="mt-3 grid gap-4 sm:grid-cols-2">
+                  <div>
+                    <div className="eyebrow mb-1.5">Requirements</div>
+                    {(ph.requirements || []).length
+                      ? <ul className="m-0 list-disc space-y-0.5 pl-4 text-[11px] text-muted">{ph.requirements.slice(0, 8).map((r: string, i: number) => <li key={i}>{r}</li>)}</ul>
+                      : <div className="text-[11px] text-faint">No extracted requirements</div>}
+                  </div>
+                  <div>
+                    <div className="eyebrow mb-1.5">Acceptance criteria</div>
+                    {(ph.acceptance_criteria || []).length
+                      ? <ul className="m-0 list-disc space-y-0.5 pl-4 text-[11px] text-muted">{ph.acceptance_criteria.slice(0, 8).map((r: string, i: number) => <li key={i}>{r}</li>)}</ul>
+                      : <div className="text-[11px] text-faint">No extracted acceptance criteria</div>}
+                  </div>
+                </div>
+                <div className="mt-2 font-mono text-[10px] text-faint">
+                  started {fmtTime(ph.started_at)} · completed {fmtTime(ph.completed_at)}
+                </div>
+              </div>
+            )) : <EmptyState title="No phases extracted yet" hint="Phases appear after the requirement document is processed during submission." />}
+          </div>
+        </Card>
+      ) : null}
+
+      {tab === "repository" ? (
+        <div className="grid gap-4 lg:grid-cols-2">
+          <Card>
+            <CardHeader eyebrow="Source" title="GitHub repository" />
+            <div className="p-4">
+              {p.github_repo_url ? (
+                <>
+                  <KV rows={[
+                    ["Repository", <a className="text-sky hover:underline" href={p.github_repo_url} target="_blank" rel="noreferrer">{p.github_repo_owner}/{p.github_repo_name}</a>],
+                    ["Default branch", p.github_default_branch || "—"],
+                    ["Working branch", p.github_working_branch || p.github_default_branch || "—"],
+                    ["Connection", <StatusBadge status={p.github_connection_status || "unknown"} />],
+                    ["Last sync", fmtTime(p.github_last_sync_at)],
+                  ]} />
+                  <Button size="sm" className="mt-4" onClick={() => github.refetch()}><RefreshCw size={12} />Refresh</Button>
+                </>
+              ) : <EmptyState icon={<Github size={15} />} title="No repository connected" />}
+            </div>
+          </Card>
+          <Card>
+            <CardHeader eyebrow="History" title="GitHub activity" />
+            <div className="space-y-1 p-4">
+              {((github.data?.activity || p.github_activity || []) as any[]).map((a) => (
+                <div key={a.id} className="flex flex-wrap items-center gap-2 border-b border-line py-2 last:border-0">
+                  <StatusBadge status={a.event_status || "recorded"} />
+                  <span className="text-[11.5px]"><strong>{a.event_type}</strong>{a.branch_name ? ` · ${a.branch_name}` : ""}{a.commit_sha ? ` · ${a.commit_sha.slice(0, 7)}` : ""}{a.pull_request_number ? ` · PR #${a.pull_request_number}` : ""}</span>
+                  <span className="ml-auto font-mono text-[10px] text-faint">{fmtTime(a.created_at)}</span>
+                </div>
+              ))}
+              {!(github.data?.activity || p.github_activity || []).length ? <EmptyState title="No GitHub activity recorded yet" /> : null}
+              {github.data?.live?.commits?.length ? (
+                <div className="pt-3">
+                  <div className="eyebrow mb-1.5">Latest commits</div>
+                  {github.data.live.commits.slice(0, 5).map((c: any) => (
+                    <div key={c.sha} className="flex items-center gap-2 py-1 text-[11px]">
+                      <span className="font-mono text-[10px] text-signal">{c.sha.slice(0, 7)}</span>
+                      <span className="truncate">{c.message}</span>
+                      <span className="ml-auto text-[10px] text-faint">{c.author || ""}</span>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          </Card>
+        </div>
+      ) : null}
+
+      {tab === "repository" ? <BranchPanel projectId={id} onChanged={() => { project.refetch(); github.refetch(); }} /> : null}
+
+      {tab === "deployment" ? <DeploymentPanel projectId={id} /> : null}
+
+      {tab === "architecture" ? (
+        <Card>
+          <CardHeader eyebrow="Design" title="Architecture artefacts" />
+          <div className="p-4">
+            <DomainFileList items={[...byKind("architecture"), ...byKind("tech_plan"), ...byKind("ui_spec")]} onPreview={setPreview} />
+          </div>
+        </Card>
+      ) : null}
+
+      {tab === "discussion" ? (
+        <DiscussionRoom discussion={d} agents={agentList} projectId={id}
+          onPublish={publish} onEscalate={escalate} onRefresh={() => discussion.refetch()} />
+      ) : null}
+
+      {tab === "tasks" ? (
+        <Card>
+          <DataTable rows={tasks.data || []} rowKey={(t: any) => t.id} onRow={setSelectedTask} pageSize={15}
+            empty={<EmptyState title="No tasks yet" />}
+            columns={[
+              { key: "task_key", label: "Key", render: (t: any) => <span className="font-mono text-[10.5px] text-faint">{t.task_key}</span> },
+              { key: "title", label: "Title" },
+              { key: "phase", label: "Phase", className: "hidden md:table-cell", render: (t: any) => <span className="text-[11px] text-muted">{t.phase}</span> },
+              { key: "assigned_agent_id", label: "Agent", get: (t: any) => agentById[t.assigned_agent_id]?.name || "", className: "hidden sm:table-cell", render: (t: any) => agentById[t.assigned_agent_id]?.name || "—" },
+              { key: "status", label: "Status", render: (t: any) => <StatusBadge status={t.status} /> },
+              { key: "attempt_count", label: "Attempts", align: "right", className: "hidden lg:table-cell", render: (t: any) => <span className="font-mono">{t.attempt_count}/{t.max_attempts}</span> },
+            ]} />
+        </Card>
+      ) : null}
+
+      {tab === "agents" ? (
+        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+          {assigned.map((a: any) => <AgentCard key={a.id} agent={a} />)}
+          {!assigned.length ? <div className="sm:col-span-2 xl:col-span-3"><EmptyState title="No agents assigned yet" hint="Agents appear when tasks are assigned." /></div> : null}
+        </div>
+      ) : null}
+      {tab === "api" ? <ArtefactCard eyebrow="Contract" title="API specification" items={byKind("api_spec")} onPreview={setPreview} /> : null}
+      {tab === "database" ? <ArtefactCard eyebrow="Schema" title="Database design" items={byKind("db_design")} onPreview={setPreview} /> : null}
+      {tab === "security" ? <ArtefactCard eyebrow="Review" title="Security report" items={byKind("security_report")} onPreview={setPreview} /> : null}
+
+      {tab === "testing" ? (
+        <div className="grid gap-4 lg:grid-cols-2">
+          <Card>
+            <CardHeader eyebrow="Quality" title="QA results" />
+            <div className="p-4"><DomainFileList items={[...byKind("test_report"), ...byKind("test_strategy")]} onPreview={setPreview} /></div>
+          </Card>
+          <Card>
+            <CardHeader eyebrow="Events" title="Verification trail" />
+            <div className="p-4">
+              <ActivityList items={(activity.data || []).filter((e: any) => /test|qa|defect|execution/.test(e.type || "")).slice(0, 12)} />
+            </div>
+          </Card>
+        </div>
+      ) : null}
+
+      {tab === "files" ? (
+        <div className="grid gap-4 lg:grid-cols-2">
+          <Card>
+            <CardHeader eyebrow="Output" title={`Deliverables (${files.length})`} />
+            <div className="p-4"><DomainFileList items={files} onPreview={setPreview} /></div>
+          </Card>
+          <Card>
+            <CardHeader eyebrow="Workspace" title={`Documents (${workspaceDocs.length})`} />
+            <div className="p-4">
+              <DomainFileList items={workspaceDocs.map((x: any) => ({ id: x.id, title: x.title, kind: x.kind, path: x.path }))} onPreview={setPreview} />
+            </div>
+          </Card>
+        </div>
+      ) : null}
+
+      {tab === "history" ? (
+        <div className="grid gap-4 lg:grid-cols-2">
+          <Card>
+            <CardHeader eyebrow="Executions" title="Task history" />
+            <div className="p-4">
+              {(tasks.data || []).map((t: any) => (
+                <div key={t.id} className="flex flex-wrap items-center gap-2 border-b border-line py-2 last:border-0">
+                  <span className="font-mono text-[10px] text-faint">{t.task_key}</span>
+                  <StatusBadge status={t.status} />
+                  <span className="min-w-0 flex-1 truncate text-[11px] text-muted">{t.attempt_count}/{t.max_attempts} attempts · {t.summary || "no summary"}</span>
+                  <Button size="sm" variant="ghost" onClick={() => setSelectedTask(t)}>Details</Button>
+                </div>
+              ))}
+              {!(tasks.data || []).length ? <EmptyState title="No executions yet" /> : null}
+            </div>
+          </Card>
+          <Card>
+            <CardHeader eyebrow="Audit" title="Activity trail" />
+            <div className="p-4">
+              <ActivityList items={(activity.data || []).filter((e: any) => /execut|decision|task|stage/.test(e.type || "")).slice(0, 20)} />
+            </div>
+          </Card>
+        </div>
+      ) : null}
+
+      {selectedTask ? <TaskDrawer taskId={selectedTask.id} onClose={() => setSelectedTask(null)} /> : null}
+      {preview ? <PreviewDrawer projectId={id} path={preview} onClose={() => setPreview(null)} /> : null}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------- fragments */
+function ActivityList({ items }: { items: any[] }) {
+  if (!items?.length) return <EmptyState title="Nothing recorded yet" />;
+  return (
+    <ol className="m-0 list-none space-y-0 p-0">
+      {items.map((item, i) => (
+        <li key={item.id ?? i} className="relative flex gap-3 pb-3 last:pb-0">
+          {i < items.length - 1 ? <span className="absolute left-[3px] top-3 bottom-0 w-px bg-line" /> : null}
+          <span className="relative z-[1] mt-1.5 h-[7px] w-[7px] shrink-0 rounded-full bg-sky" />
+          <div className="min-w-0 flex-1">
+            <p className="m-0 text-[11.5px] leading-snug">{item.summary || item.message || item.type}</p>
+            <div className="mt-0.5 font-mono text-[10px] text-faint">{item.type} · {fmtTime(item.created_at)}</div>
+          </div>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+function ArtefactCard({ eyebrow, title, items, onPreview }: { eyebrow: string; title: string; items: any[]; onPreview: (p: string) => void }) {
+  return (
+    <Card>
+      <CardHeader eyebrow={eyebrow} title={title} />
+      <div className="p-4"><DomainFileList items={items} onPreview={onPreview} /></div>
+    </Card>
+  );
+}
+
+function PreviewDrawer({ projectId, path, onClose }: { projectId: string; path: string; onClose: () => void }) {
+  const [content, setContent] = useState<any>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    getDocumentContent(projectId, path).then(setContent).catch((e: any) => setError(e.message));
+  }, [projectId, path]);
+  return (
+    <Drawer title={path} subtitle="Rendered from the workspace" onClose={onClose} width="720px">
+      {error ? <ErrorState message={error} /> : null}
+      {!error && content == null ? <LoadingState rows={6} /> : null}
+      {content != null ? <pre className="doc-view">{typeof content === "string" ? content : JSON.stringify(content, null, 2)}</pre> : null}
+    </Drawer>
+  );
+}
+
+/* ------------------------------------------------------------- discussion */
+function DiscussionRoom({ discussion, agents, projectId, onPublish, onEscalate, onRefresh }: {
+  discussion: any; agents: any[]; projectId: string;
+  onPublish: (id: string, choice: string) => void; onEscalate: () => void; onRefresh: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [agentFilter, setAgentFilter] = useState("");
+  const [kindFilter, setKindFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState("");
+  const nameOf = (id: string) => agents.find((a) => a.id === id)?.name || (id ? id.slice(0, 8) : "System");
+
+  const messages = (discussion.messages || []).filter((m: any) =>
+    (!query || `${m.message || ""} ${nameOf(m.from_agent_id)}`.toLowerCase().includes(query.toLowerCase()))
+    && (!agentFilter || m.from_agent_id === agentFilter));
+  const decisions = (discussion.decisions || []).filter((x: any) => !kindFilter || x.kind === kindFilter);
+  const questions = (discussion.questions || []).filter((q: any) => !statusFilter || q.status === statusFilter);
+
+  return (
+    <div className="space-y-4">
+      <Card>
+        <CardHeader eyebrow="Shared context" title="Project discussion room"
+          subtitle={`One discussion per project — every agent reads and writes the same context. ID ${discussion.discussion_id || `disc_${projectId}`}`}
+          action={<>
+            <StatusBadge status={discussion.status || "open"} />
+            <Button size="sm" onClick={onRefresh}><RefreshCw size={12} />Refresh</Button>
+            <Button size="sm" onClick={onEscalate}><AlertTriangle size={12} />Escalate stale</Button>
+          </>} />
+        <div className="flex flex-wrap items-center gap-3 px-4 py-3">
+          <AvatarGroup items={agents} max={9} />
+          <span className="text-[11px] text-muted">{(discussion.participants || []).length} participating agents</span>
+        </div>
+      </Card>
+      <div className="grid gap-4 xl:grid-cols-3">
+        <Card>
+          <CardHeader eyebrow={`Messages · ${messages.length}`} title="Thread" />
+          <div className="space-y-2 p-3">
+            <SearchBar value={query} onChange={setQuery} placeholder="Search messages…" />
+            <select value={agentFilter} onChange={(e) => setAgentFilter(e.target.value)} aria-label="Filter by agent"
+              className="h-8 w-full border border-line-strong bg-paper px-2 text-[11.5px]">
+              <option value="">All agents</option>
+              {(discussion.participants || []).map((a: any) => <option key={a.id} value={a.id}>{a.name}</option>)}
+            </select>
+            <div className="max-h-[360px] space-y-2 overflow-auto pt-1">
+              {messages.slice(-40).map((m: any) => (
+                <article key={m.id} className="border border-line bg-paper p-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <strong className="text-[11px]">{nameOf(m.from_agent_id)}</strong>
+                    <span className="font-mono text-[9.5px] text-faint">{fmtTime(m.created_at)}</span>
+                  </div>
+                  <p className="m-0 mt-1 text-[11.5px] leading-relaxed">{m.message}</p>
+                </article>
+              ))}
+              {!messages.length ? <EmptyState icon={<MessageSquare size={15} />} title="No messages yet" /> : null}
+            </div>
+          </div>
+        </Card>
+        <Card>
+          <CardHeader eyebrow={`Questions · ${questions.length}`} title="Open threads"
+            action={<select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="Question status"
+              className="h-7 border border-line-strong bg-paper px-1.5 text-[10.5px]">
+              <option value="">All</option>{["open", "answered", "escalated"].map((s) => <option key={s}>{s}</option>)}
+            </select>} />
+          <div className="max-h-[430px] space-y-2 overflow-auto p-3">
+            {questions.map((q: any) => (
+              <article key={q.id} className="border border-line bg-paper p-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <StatusBadge status={q.status} />
+                  <span className="font-mono text-[9.5px] text-faint">{fmtTime(q.created_at)}</span>
+                </div>
+                <p className="m-0 mt-1.5 text-[11.5px] font-medium leading-snug">{q.question}</p>
+                {q.answer ? <p className="m-0 mt-1.5 text-[11px] text-muted">Answer: {q.answer}</p> : null}
+              </article>
+            ))}
+            {!questions.length ? <EmptyState title="No questions" /> : null}
+          </div>
+        </Card>
+        <Card>
+          <CardHeader eyebrow={`Decisions · ${decisions.length}`} title="CTO decision log"
+            action={<select value={kindFilter} onChange={(e) => setKindFilter(e.target.value)} aria-label="Decision kind"
+              className="h-7 border border-line-strong bg-paper px-1.5 text-[10.5px]">
+              <option value="">All</option>{["technical", "architecture", "question", "security", "scope", "process"].map((s) => <option key={s}>{s}</option>)}
+            </select>} />
+          <div className="max-h-[430px] overflow-auto px-3">
+            {decisions.map((decision: any) => <DecisionCard key={decision.id} decision={decision} showActions onResolve={onPublish} />)}
+            {!decisions.length ? <EmptyState title="No decisions recorded" /> : null}
+          </div>
+        </Card>
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------- deployment */
+const DEPLOY_ACTIONS = [
+  { key: "start", label: "Start", icon: <Play size={12} />, variant: "signal" as const },
+  { key: "stop", label: "Stop", icon: <Square size={12} /> },
+  { key: "restart", label: "Restart", icon: <RefreshCw size={12} /> },
+  { key: "rebuild", label: "Rebuild", icon: <Boxes size={12} /> },
+  { key: "health", label: "Health", icon: <Activity size={12} /> },
+];
+
+function DeploymentPanel({ projectId }: { projectId: string }) {
+  const deployment = useLive(["deployment", projectId], () => getProjectDeployment(projectId).catch(() => null), 8000);
+  const [busy, setBusy] = useState("");
+  const [logs, setLogs] = useState<string | null>(null);
+  const [file, setFile] = useState<any>(null);
+  const d: any = deployment.data;
+  const last = d?.last_deployment || {};
+
+  async function run(action: string) {
+    setBusy(action);
+    try {
+      const result: any = await runDeploymentAction(projectId, action);
+      if (result.ok) toast.success(`Compose ${action}: succeeded`);
+      else toast.error(`Compose ${action}: failed`);
+      deployment.refetch();
+    } catch (e: any) { toast.error(e.message); }
+    finally { setBusy(""); }
+  }
+
+  async function showLogs() {
+    setBusy("logs");
+    try { const r: any = await getDeploymentLogs(projectId); setLogs(r.output || "No log output."); }
+    catch (e: any) { toast.error(e.message); }
+    finally { setBusy(""); }
+  }
+
+  async function view(path: string) {
+    setFile({ path, loading: true });
+    try { setFile(await getDeploymentFile(projectId, path)); }
+    catch (e: any) { setFile({ path, error: e.message }); }
+  }
+
+  if (deployment.isLoading && !d) return <LoadingState rows={8} />;
+  if (!d) return <ErrorState message={(deployment.error as Error)?.message || "Deployment information unavailable"} onRetry={() => deployment.refetch()} />;
+
+  const checklist: any[] = d.checklist || [];
+  const passed = checklist.filter((c) => c.ok).length;
+  const urls = d.urls || {};
+  const canRun = Boolean(d.compose_file) && d.compose_available;
+
+  return (
+    <div className="space-y-4">
+      <Card>
+        <CardHeader eyebrow="Runtime" title="Docker deployment"
+          subtitle="Every project must be independently deployable with Docker Compose and ship a project access guide."
+          action={<StatusBadge status={d.blockers?.length ? "attention" : "ready"} label={d.blockers?.length ? `${passed}/${checklist.length} checks` : "Deployment ready"} />} />
+        <div className="grid gap-4 p-4 sm:grid-cols-2 xl:grid-cols-4">
+          {[
+            ["Compose file", d.compose_file || "missing"],
+            ["Version", d.version || "unversioned"],
+            ["Host tooling", `${d.docker_available ? "Docker" : "no Docker"} · ${d.compose_available ? "Compose" : "no Compose"}`],
+            ["Last deployment", last.at ? `${fmtTime(last.at)} · ${last.ok ? "ok" : "failed"}` : "never"],
+          ].map(([label, value]) => (
+            <div key={label}>
+              <div className="eyebrow">{label}</div>
+              <div className="mt-1 font-mono text-[11px]">{value}</div>
+            </div>
+          ))}
+        </div>
+        {d.compose_error ? <p className="m-0 border-t border-line px-4 py-2.5 text-[11px] text-rose"><strong>Compose validation:</strong> {String(d.compose_error).slice(0, 400)}</p> : null}
+      </Card>
+      <div className="grid gap-4 lg:grid-cols-2">
+        <Card>
+          <CardHeader eyebrow={`Checklist · ${passed}/${checklist.length}`} title="Mandatory gates" />
+          <div className="divide-y divide-line">
+            {checklist.map((c) => (
+              <div key={c.key} className="flex items-center gap-2.5 px-4 py-2.5">
+                <CheckMark ok={c.ok} />
+                <span className="flex-1 text-[11.5px]">{c.label}</span>
+                <span className="font-mono text-[10px] text-faint">{c.ok ? "pass" : (c.detail || "missing")}</span>
+              </div>
+            ))}
+            {!checklist.length ? <EmptyState title="No checklist available" /> : null}
+          </div>
+        </Card>
+        <Card>
+          <CardHeader eyebrow="Access" title="Endpoints"
+            action={<>
+              {urls.frontend ? <Button size="sm" asChild><a href={urls.frontend} target="_blank" rel="noreferrer">Open app</a></Button> : null}
+              {urls.api_docs ? <Button size="sm" asChild><a href={urls.api_docs} target="_blank" rel="noreferrer">API docs</a></Button> : null}
+            </>} />
+          <div className="p-4">
+            <KV rows={[
+              ["Frontend", urls.frontend || "not exposed"],
+              ["Backend", urls.backend || "not exposed"],
+              ["API documentation", urls.api_docs || "not exposed"],
+              ["Admin", urls.admin || "not exposed"],
+              ["Database", "internal service (db)"],
+            ]} />
+            <div className="mt-4 flex flex-wrap gap-2">
+              <Button size="sm" onClick={() => view("login.txt")}><Lock size={12} />View login.txt</Button>
+              {d.files?.some((f: any) => f.path === "docker-compose.yml") ? (
+                <Button size="sm" onClick={() => view("docker-compose.yml")}><Code2 size={12} />Compose file</Button>
+              ) : null}
+            </div>
+          </div>
+        </Card>
+      </div>
+      <Card>
+        <CardHeader eyebrow="Operations" title="Deployment actions"
+          subtitle="Actions run real Docker Compose commands inside the project workspace. Volumes are never removed." />
+        <div className="space-y-3 p-4">
+          <div className="flex flex-wrap gap-2">
+            {DEPLOY_ACTIONS.map((a) => (
+              <Button key={a.key} size="sm" variant={a.variant ?? "outline"} disabled={!canRun || (!!busy && busy !== a.key)}
+                loading={busy === a.key} onClick={() => run(a.key)}>{a.icon}{a.label}</Button>
+            ))}
+            <Button size="sm" disabled={!canRun} loading={busy === "logs"} onClick={showLogs}><FileText size={12} />Logs</Button>
+          </div>
+          {!canRun ? <p className="m-0 text-[11px] text-muted">Start actions need a docker-compose.yml in the workspace and Docker Compose on the host.</p> : null}
+          {logs != null ? <pre className="log-view">{logs}</pre> : null}
+        </div>
+      </Card>
+      <div className="grid gap-4 lg:grid-cols-2">
+        <Card>
+          <CardHeader eyebrow={`Services · ${(d.services || []).length}`} title="Compose services" />
+          <div className="divide-y divide-line">
+            {(d.services || []).map((s: any) => (
+              <div key={s.name} className="flex items-start gap-3 px-4 py-2.5">
+                <strong className="min-w-[110px] text-[11.5px]">{s.name}</strong>
+                <span className="flex-1 text-[11px] text-muted">
+                  {s.image || (s.build ? "build" : "service")}
+                  {s.ports?.length ? ` · ${s.ports.map((p: any) => `${p.published}→${p.target}`).join(", ")}` : ""}
+                  {s.healthcheck ? " · healthcheck" : ""}
+                </span>
+              </div>
+            ))}
+            {!(d.services || []).length ? <EmptyState title="No Compose services detected" hint="Add docker-compose.yml to the workspace." /> : null}
+          </div>
+        </Card>
+        <Card>
+          <CardHeader eyebrow={`Containers · ${(d.containers || []).length}`} title="Live containers" />
+          <div className="divide-y divide-line">
+            {(d.containers || []).map((c: any) => (
+              <div key={c.name || c.service} className="flex items-center gap-2 px-4 py-2.5">
+                <span className="flex-1 text-[11.5px]">{c.service || c.name}</span>
+                <StatusBadge status={c.health || c.state || "unknown"} />
+                <span className="font-mono text-[10px] text-faint">{c.status || ""}</span>
+              </div>
+            ))}
+            {!(d.containers || []).length ? <EmptyState title="No running containers" hint="Start the services to see live status." /> : null}
+          </div>
+        </Card>
+      </div>
+      <Card>
+        <CardHeader eyebrow={`Files · ${(d.files || []).length}`} title="Deployment package"
+          subtitle="Allow-listed deployment documents. .env and secrets are never exposed." />
+        <div className="grid gap-1 p-4 sm:grid-cols-2">
+          {(d.files || []).map((f: any) => (
+            <button key={f.path} onClick={() => view(f.path)}
+              className="flex items-center gap-2 border-b border-line py-2 text-left font-mono text-[10.5px] hover:text-signal">
+              <FileText size={12} className="shrink-0 text-faint" />
+              <span className="flex-1 truncate">{f.path}</span>
+              {f.required ? <Badge tone="accent">required</Badge> : null}
+            </button>
+          ))}
+          {!(d.files || []).length ? <div className="sm:col-span-2"><EmptyState title="No deployment files" hint="The deployment package has not been generated yet." /></div> : null}
+        </div>
+      </Card>
+      {file ? (
+        <Drawer title={file.path} onClose={() => setFile(null)} width="680px">
+          {file.loading ? <LoadingState rows={6} /> : null}
+          {file.error ? <ErrorState message={file.error} /> : null}
+          {file.content != null ? <pre className="doc-view">{file.content}</pre> : null}
+        </Drawer>
+      ) : null}
+    </div>
+  );
+}
+
+function BranchPanel({ projectId, onChanged }: { projectId: string; onChanged: () => void }) {
+  const branches = useLive(["project-branches", projectId], () => getProjectBranches(projectId).catch(() => null), 10000);
+  const status = useLive(["project-git-status", projectId], () => getProjectGitStatus(projectId).catch(() => null), 10000);
+  const [newBranch, setNewBranch] = useState("");
+  const [busy, setBusy] = useState(false);
+  const b: any = branches.data;
+  const s: any = status.data;
+
+  async function switchBranch(branch: string) {
+    setBusy(true);
+    try {
+      await switchProjectBranch(projectId, branch);
+      toast.success(`Switched to ${branch}`);
+      branches.refetch(); status.refetch(); onChanged();
+    } catch (e: any) { toast.error(e.message); }
+    finally { setBusy(false); }
+  }
+
+  async function createBranch() {
+    if (!newBranch.trim()) return;
+    setBusy(true);
+    try {
+      await createProjectBranch(projectId, newBranch.trim());
+      toast.success(`Created ${newBranch}`);
+      setNewBranch("");
+      branches.refetch(); status.refetch(); onChanged();
+    } catch (e: any) { toast.error(e.message); }
+    finally { setBusy(false); }
+  }
+
+  async function fetchAll() {
+    setBusy(true);
+    try {
+      await fetchProjectBranches(projectId);
+      toast.success("Fetched");
+      branches.refetch(); status.refetch();
+    } catch (e: any) { toast.error(e.message); }
+    finally { setBusy(false); }
+  }
+
+  if (!b) return null;
+  return (
+    <Card>
+      <CardHeader eyebrow="Git" title="Branch management"
+        action={<Button size="sm" onClick={fetchAll} loading={busy}><RefreshCw size={12} />Fetch</Button>} />
+      <div className="space-y-3 p-4">
+        <KV rows={[
+          ["Repository", b.repository_name || s?.repository_url || "—"],
+          ["Current branch", b.current_branch || "—"],
+          ["Default branch", b.default_branch || "—"],
+          ["Working tree", s?.status?.clean ? "clean" : `${s?.status?.uncommitted_count ?? 0} uncommitted`],
+          ["Latest commit", s?.latest_commit ? `${s.latest_commit.sha} · ${s.latest_commit.message}` : "—"],
+        ]} />
+        <div className="flex flex-wrap items-center gap-2">
+          <select value={b.current_branch || ""} onChange={(e) => switchBranch(e.target.value)}
+            className="h-8 border border-line-strong bg-paper px-2 text-[11.5px]" disabled={busy}>
+            {(b.local_branches || []).map((br: string) => <option key={br} value={br}>{br}</option>)}
+          </select>
+          <span className="text-[10.5px] text-faint">local branches: {(b.local_branches || []).length}</span>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <input value={newBranch} onChange={(e) => setNewBranch(e.target.value)} placeholder="new-branch-name"
+            className="h-8 border border-line-strong bg-paper px-2 text-[11.5px]" />
+          <Button className="h-8" size="sm" onClick={createBranch} loading={busy}>Create branch</Button>
+        </div>
+        {!s?.status?.clean ? (
+          <p className="m-0 text-[11px] text-amber">Uncommitted changes present. Commit or stash before switching.</p>
+        ) : null}
+      </div>
+    </Card>
+  );
+}

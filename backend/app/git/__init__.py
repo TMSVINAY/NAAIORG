@@ -1,0 +1,1 @@
+"""Git integration router: credentials (encrypted) and branch management."""

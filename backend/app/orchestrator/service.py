@@ -1,0 +1,1876 @@
+"""Orchestrator service: asyncio event consumer + dispatcher + stage driver."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import random
+import re
+import time
+from typing import Any, Optional
+
+from sqlalchemy.orm import Session
+
+from ..activity import emit
+from ..audit.service import audit
+from ..config import DEFAULT_MODEL_TIERS, get_settings
+from ..db import db_session
+from ..decisions.service import (
+    create_proposal,
+    escalate_stale_questions,
+    resolve_decision,
+    resolve_open_questions,
+)
+from ..models import (
+    Agent,
+    AgentQuestion,
+    Communication,
+    Decision,
+    Project,
+    Requirement,
+    RequirementCoverage,
+    Task,
+    TaskDependency,
+    TaskDeliverable,
+    TaskExecution,
+    new_id,
+    now_ms,
+)
+from ..notifications.service import notify_major
+from ..opencode.client import OpenCodeClient
+from ..org.catalog import AGENT_BY_KEY
+from ..tasks.engine import claim_execution, complete_execution, fail_execution, ready_tasks
+from .prompts import build_task_packet
+from .pubsub import bus  # noqa: F401  (re-exported)
+from .report import (
+    STATUS_BLOCKED,
+    STATUS_NEEDS_CLARIFICATION,
+    TaskReport,
+    parse_task_report,
+)
+from .stages import (
+    LEGACY_STATUS_MAP,
+    LIVE_STATUSES,
+    STAGE_BY_KEY,
+    STAGES,
+    agent_id_for,
+    create_stage_tasks,
+    default_agent_for_type,
+    recompute_progress,
+    stage_tasks,
+)
+
+log = logging.getLogger("orchestrator.service")
+
+PROMPT_TIMEOUT_S = 1800.0
+TICK_S = 1.5
+RECOVERY_STALE_MS = 45 * 60 * 1000
+
+# Autonomous recovery bounds. Every loop is finite: after these limits the
+# CTO records a decision and the Product Owner is notified instead of the
+# project waiting silently forever.
+MAX_AUTO_REASSIGN = 2
+MAX_AUTO_RESTART = 2
+SECURITY_REMEDIATION_LIMIT = 2
+MAX_TOP_RECOVERIES = 3
+STALL_TRIGGER_S = 8 * 60
+QUERY_TIMEOUT_DEFAULT_S = 900
+TOP_AGENT_KEY = "chief-ai-officer"
+
+# Agents that may pick up a task of a given type when its assigned owner is
+# saturated (work stealing). Restricted to the same discipline so write scopes
+# and quality expectations still hold — never an arbitrary agent.
+TYPE_ELIGIBLE_AGENTS: dict[str, tuple[str, ...]] = {
+    "requirement": ("business-analyst", "product-manager"),
+    "architecture": ("solution-architect", "api-architect", "database-architect",
+                     "ui-ux-architect"),
+    "development": ("backend-developer", "frontend-developer", "database-developer",
+                    "integration-engineer"),
+    "frontend": ("frontend-developer", "ui-ux-architect"),
+    "backend": ("backend-developer", "database-developer"),
+    "database": ("database-developer", "database-architect"),
+    "testing": ("functional-tester", "regression-tester", "api-tester",
+                "performance-tester", "ui-automation-tester"),
+    "security": ("app-security-auditor", "code-security-reviewer",
+                 "dependency-security-auditor", "security-manager"),
+    "devops": ("deployment-engineer", "docker-engineer", "infrastructure-engineer",
+               "ci-cd-engineer"),
+    "documentation": ("technical-writer", "api-documenter",
+                      "user-documentation-writer", "documentation-manager"),
+    "release": ("release-manager", "cto"),
+    "management": ("chief-ai-officer", "engineering-manager", "cto"),
+}
+PRIORITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+RATE_LIMIT_NEEDLES = (
+    "429", "rate limit", "rate-limit", "free-limit", "freeusage", "free usage",
+    "quota", "too many requests", "retryafterms", "resource_exhausted",
+)
+TRANSIENT_NEEDLES = (
+    "model is unavailable", "503", "timeout", "timed out", "connection reset",
+    "connection refused", "service unavailable", "upstream request failed",
+    "temporarily unavailable",
+)
+
+# in-memory registries (single-process orchestrator)
+_sessions: dict[str, dict[str, Any]] = {}       # sessionID -> ctx
+_waiters: dict[str, asyncio.Future] = {}       # sessionID -> future
+# Running executions per agent. An agent may run up to `max_parallel_tasks`
+# concurrent sessions; the global ceiling still applies on top.
+_agent_runs: dict[str, int] = {}
+_busy_agents: set[str] = set()                 # agents with >= 1 running execution
+_scheduled_tasks: set[str] = set()             # tasks already handed to a session
+_rr_cursor = 0                                 # per-project fairness rotation
+_last_action_written: dict[str, float] = {}    # agent id -> last db write time
+_oc: Optional[OpenCodeClient] = None
+_tasks_spawned = 0
+
+_stop = asyncio.Event()
+_main_task: Optional[asyncio.Task] = None
+_emergency_active = False
+
+
+def _enabled() -> bool:
+    return os.environ.get("ORCH_DISPATCH_ENABLED", "1").lower() not in ("0", "false", "no")
+
+
+# ---------------------------------------------------------------------------
+# lifecycle
+# ---------------------------------------------------------------------------
+
+async def start_orchestrator() -> None:
+    global _main_task, _oc
+    if not _enabled():
+        log.info("orchestrator dispatch disabled (ORCH_DISPATCH_ENABLED)")
+        return
+    _stop.clear()
+    try:
+        _oc = OpenCodeClient(timeout=PROMPT_TIMEOUT_S)
+    except Exception as e:  # noqa: BLE001 — keep API up even if OpenCode creds missing
+        log.error("cannot init OpenCodeClient: %s", e)
+        _oc = None
+    recover_on_boot()
+    _main_task = asyncio.create_task(_loop(), name="orchestrator-loop")
+    log.info("orchestrator started")
+
+
+async def stop_orchestrator() -> None:
+    global _main_task
+    _stop.set()
+    if _main_task:
+        _main_task.cancel()
+        try:
+            await _main_task
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            pass
+    if _oc:
+        try:
+            await _oc.aclose()
+        except Exception:  # noqa: BLE001
+            pass
+    _main_task = None
+    log.info("orchestrator stopped")
+
+
+def recover_on_boot() -> None:
+    """Release orphaned executions + requeue their tasks (milestone-1 §6.12)."""
+    try:
+        with db_session() as db:
+            cutoff = now_ms() - RECOVERY_STALE_MS
+            stale = (db.query(TaskExecution)
+                     .filter(TaskExecution.status == "running")
+                     .all())
+            for exe in stale:
+                task = db.query(Task).filter_by(id=exe.task_id).first()
+                exe.status = "interrupted"
+                exe.error = (exe.error or "") + " [orchestrator restart: orphaned execution]"
+                exe.finished_at = now_ms()
+                if task and task.status in ("in_progress", "assigned"):
+                    task.status = "backlog"
+                    task.ready_at = now_ms()
+                    task.next_attempt_at = None
+                if exe.agent_id:
+                    agent = db.query(Agent).filter_by(id=exe.agent_id).first()
+                    if agent and agent.status == "working":
+                        agent.status = "idle"
+                        agent.current_task_id = None
+            # Safety net: any agent stuck "working" with no running execution.
+            running_agent_ids = {r[0] for r in db.query(TaskExecution.agent_id)
+                                 .filter(TaskExecution.status == "running", TaskExecution.agent_id.isnot(None)).all()}
+            stuck = db.query(Agent).filter(Agent.status == "working").all()
+            for a in stuck:
+                if a.id not in running_agent_ids:
+                    a.status = "idle"
+                    a.current_task_id = None
+                    a.last_action = (a.last_action or "") + " [recovered: no running execution]"
+            db.commit()
+            _busy_agents.clear()
+            _agent_runs.clear()
+            _scheduled_tasks.clear()
+    except Exception as e:  # noqa: BLE001
+        log.error("boot recovery failed: %s", e)
+
+
+# ---------------------------------------------------------------------------
+# main loop
+# ---------------------------------------------------------------------------
+
+async def _loop() -> None:
+    event_task = asyncio.create_task(_event_consumer(), name="oc-events")
+    try:
+        while not _stop.is_set():
+            try:
+                _tick()   # sync + fast; must run on the event-loop thread to spawn tasks
+            except Exception as e:  # noqa: BLE001
+                log.exception("tick failed: %s", e)
+            try:
+                await asyncio.wait_for(_stop.wait(), timeout=TICK_S)
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        event_task.cancel()
+
+
+def _tick() -> None:
+    """One scheduling pass: stage driver first, then watchdog, cleanup, dispatch."""
+    global _emergency_active
+    try:
+        from ..governance.state import is_emergency_stopped
+
+        if is_emergency_stopped():
+            _enforce_emergency_stop()
+            return
+        if _emergency_active:
+            _emergency_active = False
+            log.info("emergency stop cleared; resuming scheduling")
+    except Exception as e:  # noqa: BLE001 — never let the stop check kill the loop
+        log.warning("emergency-stop check failed: %s", e)
+
+    try:
+        _stage_driver()
+    except Exception as e:  # noqa: BLE001
+        log.exception("stage driver error: %s", e)
+    try:
+        _watchdog_stale_executions()
+    except Exception as e:  # noqa: BLE001
+        log.warning("watchdog error: %s", e)
+    try:
+        _cleanup_stale_agents()
+    except Exception as e:  # noqa: BLE001
+        log.warning("stale-agent cleanup error: %s", e)
+    try:
+        _resolve_questions()
+    except Exception as e:  # noqa: BLE001
+        log.warning("question resolution error: %s", e)
+    try:
+        _recover_tasks()
+    except Exception as e:  # noqa: BLE001
+        log.warning("task recovery error: %s", e)
+    try:
+        _recover_stalled_projects()
+    except Exception as e:  # noqa: BLE001
+        log.warning("stall recovery error: %s", e)
+    _dispatch()
+
+
+def _enforce_emergency_stop() -> None:
+    """Halt all scheduling and interrupt in-flight agent sessions (best effort)."""
+    global _emergency_active
+    if _emergency_active:
+        return
+    _emergency_active = True
+    log.warning("EMERGENCY STOP active: halting dispatch and interrupting sessions")
+    if _oc is None or not _sessions:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    for session_id in list(_sessions):
+        loop.create_task(_interrupt_quiet(session_id))
+
+
+async def _interrupt_quiet(session_id: str) -> None:
+    try:
+        if _oc is not None:
+            await _oc.interrupt(session_id)
+    except Exception as e:  # noqa: BLE001
+        log.warning("emergency interrupt failed for %s: %s", session_id, e)
+
+
+def _watchdog_stale_executions() -> None:
+    """Requeue long-stalled executions that stopped heartbeating (best-effort)."""
+    try:
+        with db_session() as db:
+            now = now_ms()
+            # 20 min stale threshold
+            stale = (db.query(TaskExecution)
+                     .filter(TaskExecution.status == "running")
+                     .all())
+            changed = False
+            for exe in stale:
+                last = exe.heartbeat_at or exe.locked_at or exe.created_at
+                if not last or (now - last) < (20 * 60 * 1000):
+                    continue
+                # Skip only executions that still have a live in-memory session;
+                # the same agent may legitimately run other tasks in parallel.
+                if exe.session_id and exe.session_id in _sessions:
+                    continue
+                task = db.query(Task).filter_by(id=exe.task_id).first()
+                exe.status = "interrupted"
+                exe.error = (exe.error or "") + " [watchdog: stale execution]"
+                exe.finished_at = now
+                if task and task.status in ("in_progress", "assigned"):
+                    task.status = "backlog"
+                    task.blocked_reason = None
+                    task.ready_at = now
+                    task.next_attempt_at = None
+                    changed = True
+                if exe.agent_id:
+                    ag = db.query(Agent).filter_by(id=exe.agent_id).first()
+                    if ag and ag.status == "working":
+                        ag.status = "idle"
+                        ag.current_task_id = None
+                        ag.last_action = (ag.last_action or "") + " [watchdog recovery]"
+                        changed = True
+            if changed:
+                db.commit()
+    except Exception as e:  # noqa: BLE001
+        log.warning("watchdog_stale_executions failed: %s", e)
+
+
+def _resolve_questions() -> None:
+    """Resolve every open agent question through the autonomous hierarchy.
+
+    The central decision engine searches prior decisions, the approved SRS and
+    architecture, then records a decision with rationale and unblocks the task.
+    Stale questions are escalated to the CTO / Deputy CTO. No human gate.
+    """
+    try:
+        from ..models import Setting
+
+        with db_session() as db:
+            resolved = resolve_open_questions(db, actor_id="decision-engine")
+            if resolved:
+                log.info("auto-resolved %d question(s)", len(resolved))
+            timeout_s = QUERY_TIMEOUT_DEFAULT_S
+            row = db.get(Setting, "query_resolution")
+            if row and row.value:
+                try:
+                    timeout_s = max(1, int(row.value.get("timeout_s", QUERY_TIMEOUT_DEFAULT_S)))
+                except (TypeError, ValueError):
+                    pass
+            escalated = escalate_stale_questions(db, timeout_s=timeout_s, actor_id="system")
+            if escalated:
+                log.info("escalated %d stale question(s)", len(escalated))
+    except Exception as e:  # noqa: BLE001
+        log.warning("_resolve_questions failed: %s", e)
+
+
+def _alternate_agent(db: Session, task: Task) -> Optional[Agent]:
+    """Pick a different idle agent, preferring the type's default specialist."""
+    wanted = default_agent_for_type(task.type)
+    idle = db.query(Agent).filter(Agent.status == "idle").all()
+    for agent in idle:
+        if agent.id != task.assigned_agent_id and agent.agent_key == wanted:
+            return agent
+    for agent in idle:
+        if agent.id != task.assigned_agent_id:
+            return agent
+    return None
+
+
+def _report_recovery_failure(db: Session, task: Task, project: Project) -> None:
+    """Record a CTO decision and notify the Product Owner once recovery is exhausted."""
+    existing = (
+        db.query(Decision)
+        .filter_by(project_id=project.id, kind="technical", status="accepted",
+                   source_task_id=task.id)
+        .first()
+    )
+    if existing is not None:
+        return
+    reason = (task.blocked_reason or "unknown blocker")[:600]
+    try:
+        proposal = create_proposal(
+            db,
+            title=f"Recovery exhausted: {task.task_key}",
+            body=f"Task {task.task_key} could not be recovered automatically after bounded "
+                 f"retries. Reason: {reason}",
+            kind="technical",
+            project_id=project.id,
+            source_task_id=task.id,
+            actor_type="system",
+            actor_id="agent-monitor",
+        )
+        resolve_decision(
+            db,
+            proposal.id,
+            decided_by="cto",
+            actor_type="agent",
+            selected_decision=(
+                "PM/CTO review required: split or reassign the blocked task and resume "
+                "execution. The project stays active; the Product Owner is informed."
+            ),
+            rationale=(
+                "Bounded autonomous recovery was exhausted. A recorded CTO decision "
+                "prevents an indefinite silent stall and gives the PM a concrete action."
+            ),
+            alternatives=["Loop indefinitely", "Abandon the project"],
+            risk_assessment={"level": "high", "recovery": "exhausted"},
+            instructions="PM reviews the blocker, decomposes or reassigns the task, then resumes.",
+            authority_level="ai_executive",
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning("could not record recovery decision for %s: %s", task.task_key, e)
+    notify_major(
+        db,
+        event_key=f"recovery.failed:{task.id}",
+        category="recovery",
+        title=f"Autonomous recovery failed: {task.task_key}"[:200],
+        body=reason,
+        project_id=project.id,
+        task_id=task.id,
+        href=f"/projects/{project.id}",
+        commit=True,
+    )
+
+
+def _find_dependency_cycles(db: Session, project_id: str) -> list[list[Task]]:
+    tasks = db.query(Task).filter_by(project_id=project_id).all()
+    by_id = {t.id: t for t in tasks}
+    graph: dict[str, list[str]] = {}
+    for t in tasks:
+        deps = db.query(TaskDependency).filter_by(task_id=t.id).all()
+        graph[t.id] = [d.depends_on_task_id for d in deps if d.depends_on_task_id in by_id]
+
+    WHITE, GRAY, BLACK = 0, 1, 2
+    color = {tid: WHITE for tid in graph}
+    cycles: list[list[Task]] = []
+
+    def dfs(node: str, stack: list[str]) -> None:
+        color[node] = GRAY
+        stack.append(node)
+        for nxt in graph.get(node, []):
+            if color.get(nxt) == GRAY:
+                idx = stack.index(nxt)
+                cycles.append([by_id[x] for x in stack[idx:]])
+            elif color.get(nxt) == WHITE:
+                dfs(nxt, stack)
+        stack.pop()
+        color[node] = BLACK
+
+    for tid in graph:
+        if color[tid] == WHITE:
+            dfs(tid, [])
+    return cycles
+
+
+def _break_circular_dependencies(db: Session, project: Project) -> None:
+    changed = False
+    for cycle in _find_dependency_cycles(db, project.id):
+        if not cycle:
+            continue
+        dependent, dependency = cycle[-1], cycle[0]
+        edge = (
+            db.query(TaskDependency)
+            .filter_by(task_id=dependent.id, depends_on_task_id=dependency.id)
+            .first()
+        )
+        if edge is None:
+            continue
+        db.delete(edge)
+        if dependent.status in ("blocked", "backlog"):
+            dependent.status = "backlog"
+            dependent.blocked_reason = "circular dependency broken automatically"
+        changed = True
+        emit(
+            db,
+            "dependency.cycle_broken",
+            f"Broke circular dependency {dependency.task_key} -> {dependent.task_key}",
+            project_id=project.id,
+            task_id=dependent.id,
+            commit=False,
+        )
+    if changed:
+        db.commit()
+
+
+def _recover_tasks() -> None:
+    """Keep execution moving without human intervention.
+
+    * break circular dependencies
+    * reassign and requeue failed tasks (bounded)
+    * restart blocked tasks whose question has been answered (bounded)
+    * after the bound, record a CTO decision and notify the Product Owner
+    """
+    try:
+        with db_session() as db:
+            projects = {p.id: p for p in db.query(Project).all()}
+            for project in projects.values():
+                if project.status in ("completed", "cancelled", "draft", "awaiting_requirements"):
+                    continue
+                if project.paused_at:
+                    continue
+                _break_circular_dependencies(db, project)
+
+            changed = False
+            for task in db.query(Task).filter(Task.status == "failed").all():
+                project = projects.get(task.project_id)
+                if project is None or project.paused_at:
+                    continue
+                if project.status in ("completed", "cancelled"):
+                    continue
+                # Guard: while a top-agent recovery task is in flight for this
+                # project/phase, do not auto-reassign/restart the stuck work;
+                # the top agent owns it. This prevents a repeated recovery loop.
+                if _top_recovery_in_flight(db, project.id, task.phase):
+                    continue
+                tag = task.blocked_reason or ""
+                match = re.search(r"\[auto-reassign:(\d+)\]", tag)
+                count = int(match.group(1)) if match else 0
+                if count >= MAX_AUTO_REASSIGN:
+                    _report_recovery_failure(db, task, project)
+                    continue
+                alt = _alternate_agent(db, task)
+                if alt is not None:
+                    task.assigned_agent_id = alt.id
+                task.attempt_count = 0
+                task.status = "backlog"
+                task.model_override = None
+                task.next_attempt_at = None
+                task.ready_at = now_ms()
+                cleaned = re.sub(r"\[auto-reassign:\d+\]", "", tag).strip()
+                task.blocked_reason = (f"{cleaned} [auto-reassign:{count + 1}]").strip()
+                changed = True
+                emit(
+                    db, "task.reassigned",
+                    f"{task.task_key}: auto-reassigned after failure"
+                    + (f" to {alt.name}" if alt else ""),
+                    project_id=task.project_id, task_id=task.id, commit=False,
+                )
+
+            for task in db.query(Task).filter(Task.status == "blocked").all():
+                project = projects.get(task.project_id)
+                if project is None or project.paused_at:
+                    continue
+                if project.status in ("completed", "cancelled"):
+                    continue
+                if db.query(AgentQuestion).filter_by(task_id=task.id, status="open").first():
+                    continue
+                if _top_recovery_in_flight(db, project.id, task.phase):
+                    continue
+                tag = task.blocked_reason or ""
+                match = re.search(r"\[auto-restart:(\d+)\]", tag)
+                count = int(match.group(1)) if match else 0
+                if count >= MAX_AUTO_RESTART:
+                    _report_recovery_failure(db, task, project)
+                    continue
+                task.status = "backlog"
+                task.next_attempt_at = None
+                task.ready_at = now_ms()
+                cleaned = re.sub(r"\[auto-restart:\d+\]", "", tag).strip()
+                task.blocked_reason = (f"{cleaned} [auto-restart:{count + 1}]").strip()
+                changed = True
+                emit(
+                    db, "task.restarted",
+                    f"{task.task_key}: blocked task auto-restarted",
+                    project_id=task.project_id, task_id=task.id, commit=False,
+                )
+            if changed:
+                db.commit()
+    except Exception as e:  # noqa: BLE001
+        log.warning("_recover_tasks failed: %s", e)
+
+
+def _recover_stalled_projects() -> None:
+    """Hand a stalled project to the top AI agent instead of leaving it idle.
+
+    A project is stalled when its current stage still has unfinished work but
+    nothing is running, nothing is dispatchable, no question is open, and the
+    dispatcher has spare capacity (otherwise the backlog is simply waiting its
+    turn). After a sustained stall the top agent gets a management task to
+    diagnose and fix the blocker, and the stage's stuck work gets one fresh
+    bounded retry budget. Stall first-seen time is persisted on the project so
+    detection survives an orchestrator restart.
+    """
+    try:
+        with db_session() as db:
+            projects = (db.query(Project)
+                        .filter(Project.status.in_(list(LIVE_STATUSES)))
+                        .filter(Project.paused_at.is_(None)).all())
+            now_ms_val = now_ms()
+            trigger_ms = STALL_TRIGGER_S * 1000
+            # Per-project capacity gate: a backlog is only a stall when the
+            # project itself could make progress if capacity were available.
+            # Global saturation alone does not stall a project whose own
+            # agents still have free slots, and a fully saturated system is
+            # just waiting its turn (not a stall).
+            settings = get_settings()
+            global_capacity = settings.max_concurrent_executions - sum(_agent_runs.values())
+            for project in projects:
+                stage = STAGE_BY_KEY.get(project.status)
+                tasks = stage_tasks(db, project.id, stage.key) if stage else []
+                # A project is a stall candidate only when its current stage has
+                # unfinished work that is neither running nor dispatchable, with
+                # no open question blocking it.
+                is_candidate = (
+                    stage is not None
+                    and bool(tasks)
+                    and not any(t.status in ("in_progress", "assigned") for t in tasks)
+                    and db.query(AgentQuestion).filter_by(
+                        project_id=project.id, status="open").count() == 0
+                    and not ready_tasks(db, project.id)
+                    and not all(t.status == "completed" for t in tasks)
+                )
+                # Per-project capacity: a saturated project is waiting, not stalled.
+                if is_candidate:
+                    has_slot = global_capacity > 0 or any(
+                        (a := db.query(Agent).filter_by(id=t.assigned_agent_id).first())
+                        is not None and _agent_slots(a) > 0
+                        for t in tasks if t.assigned_agent_id
+                    )
+                    if not has_slot:
+                        is_candidate = False
+                if not is_candidate:
+                    project.stall_first_seen_at = None
+                    continue
+                if project.stall_first_seen_at is None:
+                    project.stall_first_seen_at = now_ms_val
+                    continue
+                if (now_ms_val - project.stall_first_seen_at) < trigger_ms:
+                    continue
+                _raise_top_recovery(db, project, stage, tasks)
+                # Reset the clock whether or not recovery fired, so we do not
+                # re-trigger on every tick while a recovery task is running.
+                project.stall_first_seen_at = now_ms_val
+            db.commit()
+    except Exception as e:  # noqa: BLE001
+        log.warning("_recover_stalled_projects failed: %s", e)
+
+
+def _raise_top_recovery(db: Session, project: Project, stage, tasks) -> None:
+    prefix = f"TOP-REC-{stage.key.upper()}"
+    existing = sorted((t for t in tasks if t.task_key.startswith(prefix)),
+                      key=lambda t: t.task_key)
+    # A recovery task already running on this stage: wait for it.
+    if any(t.status != "completed" for t in existing):
+        return
+    if len(existing) >= MAX_TOP_RECOVERIES:
+        stuck = next((t for t in tasks if t.status != "completed"), None)
+        if stuck is not None:
+            _report_recovery_failure(db, stuck, project)
+        return
+    top_agent_id = agent_id_for(db, TOP_AGENT_KEY)
+    if top_agent_id is None:
+        log.warning("top agent %s not found; cannot recover stalled project %s",
+                    TOP_AGENT_KEY, project.id)
+        return
+    n = len(existing) + 1
+    task = Task(
+        id=new_id("tsk"), project_id=project.id,
+        task_key=f"{prefix}-{n}",
+        title=f"Resolve stalled {stage.label} stage and drive delivery forward",
+        description=(
+            f"Project '{project.name}' is stalled in the {stage.label} stage "
+            f"(phase '{stage.key}') with no running or dispatchable work. As the "
+            f"top AI agent you own the recovery.\n"
+            "1. Read the current stage tasks, their reports and the workspace "
+            "deliverables.\n"
+            "2. Diagnose the real blocker (missing artifact, wrong path, failed "
+            "verification, conflicting reports).\n"
+            "3. Fix it end to end: create/repair the missing deliverables "
+            "yourself - you may read, create and edit any file in the project "
+            "workspace.\n"
+            "4. Make the stage's remaining deliverables complete and verified "
+            "with real commands/output.\n"
+            "5. Only if the blocker is a genuine business decision, report "
+            "NEEDS_CLARIFICATION with precise questions.\n"
+            "Do not leave the project stalled and do not invent evidence."
+        ),
+        type="management", assigned_agent_id=top_agent_id, priority="critical",
+        phase=stage.key, status="backlog",
+        definition_of_done=(
+            f"Stage '{stage.key}' unblocked and its deliverables complete and "
+            "verified; the project advances."
+        ),
+    )
+    db.add(task)
+    # Give the stage's BLOCKED work (waiting on a question/dependency) a fresh
+    # retry budget so it can run again once the top agent has repaired the
+    # deliverables. FAILED tasks are deliberately NOT reset here: they keep
+    # their status and bounded auto-reassign counter, and the top agent's
+    # management task addresses them. Resetting failed tasks into backlog on
+    # every recovery would create a repeated recovery loop.
+    for t in tasks:
+        if t.status != "blocked":
+            continue
+        t.status = "backlog"
+        t.attempt_count = 0
+        t.model_override = None
+        t.next_attempt_at = None
+        t.ready_at = now_ms()
+        cleaned = re.sub(r"\[(auto-reassign|auto-restart):\d+\]",
+                        "", t.blocked_reason or "").strip()
+        t.blocked_reason = (f"{cleaned} [top-agent-recovery]").strip()
+    db.commit()
+    emit(db, "task.created",
+         f"{task.task_key}: top-agent recovery for stalled {stage.key}",
+         project_id=project.id, task_id=task.id, agent_id=top_agent_id,
+         commit=True)
+    notify_major(
+        db,
+        event_key=f"recovery.top:{project.id}:{stage.key}:{n}",
+        category="recovery",
+        title=f"Top agent recovering stalled stage: {stage.label}"[:200],
+        body=(f"Project '{project.name}' stalled in {stage.label}; "
+              f"{TOP_AGENT_KEY} has been assigned to resolve it."),
+        project_id=project.id, task_id=task.id,
+        href=f"/projects/{project.id}", commit=True,
+    )
+
+def _top_recovery_in_flight(db: Session, project_id: str, phase: Optional[str]) -> bool:
+    """True if a non-completed top-agent recovery task exists for this project/phase."""
+    prefix = f"TOP-REC-{(phase or '').upper()}"
+    return db.query(Task.id).filter(
+        Task.project_id == project_id,
+        Task.task_key.like(f"{prefix}%"),
+        Task.status != "completed",
+    ).first() is not None
+
+
+def _cleanup_stale_agents() -> None:
+    """Runtime safety net: reset agents marked working with no running execution."""
+    with db_session() as db:
+        running_agent_ids = {
+            r[0] for r in db.query(TaskExecution.agent_id)
+            .filter(TaskExecution.status == "running", TaskExecution.agent_id.isnot(None)).all()
+        }
+        running_agent_ids |= set(_busy_agents)
+        stuck = db.query(Agent).filter(Agent.status == "working").all()
+        changed = False
+        for a in stuck:
+            if a.id not in running_agent_ids:
+                a.status = "idle"
+                a.current_task_id = None
+                a.last_action = (a.last_action or "") + " [auto-recovered: no running execution]"
+                changed = True
+        if changed:
+            db.commit()
+
+
+# ---------------------------------------------------------------------------
+# stage driver
+# ---------------------------------------------------------------------------
+
+def _stage_driver() -> None:
+    with db_session() as db:
+        live = list(LIVE_STATUSES) + list(LEGACY_STATUS_MAP)
+        projects = db.query(Project).filter(Project.status.in_(live)).all()
+        for project in projects:
+            if project.paused_at:
+                continue
+            try:
+                _advance_project(db, project)
+            except Exception as e:  # noqa: BLE001
+                log.exception("stage driver error for %s: %s", project.id, e)
+        db.commit()
+
+
+def _normalise_project_status(db: Session, project: Project) -> str:
+    """Retire legacy awaiting-approval statuses in place (no gate remains)."""
+    status = project.status or ""
+    mapped = LEGACY_STATUS_MAP.get(status)
+    if mapped and project.status != mapped:
+        project.status = mapped
+        project.phase_started_at = now_ms()
+        db.commit()
+        emit(
+            db, "project.status.normalised",
+            f"Project status {status} -> {mapped} (human approval gate removed)",
+            project_id=project.id, commit=True,
+        )
+        return mapped
+    return status
+
+
+def _advance_project(db: Session, project: Project) -> None:
+    """Advance a project automatically when its current stage is complete."""
+    status = _normalise_project_status(db, project)
+    stage = STAGE_BY_KEY.get(status)
+    if not stage:
+        return
+
+    tasks = stage_tasks(db, project.id, stage.key)
+    if not tasks:
+        create_stage_tasks(db, project, stage.key)
+        tasks = stage_tasks(db, project.id, stage.key)
+        if not tasks:
+            return
+
+    if not _stage_complete(db, project, stage):
+        return
+
+    if stage.key == "security" and not _security_clear(db, project, stage):
+        return
+
+    if stage.next_key is None:
+        blockers = _completion_blockers(db, project)
+        if blockers:
+            log.info("project %s not complete yet: %s", project.id, "; ".join(blockers[:5]))
+            return
+        _goto(db, project, "completed", stage.key)
+        return
+
+    _goto(db, project, stage.next_key, stage.key)
+
+
+def _stage_complete(db: Session, project: Project, stage) -> bool:
+    tasks = stage_tasks(db, project.id, stage.key)
+    if not tasks:
+        return False
+    if any(t.status != "completed" for t in tasks):
+        return False
+    if db.query(AgentQuestion).filter_by(project_id=project.id, status="open").count():
+        return False
+    # Deliverable gate: every completed task needs a verified deliverable.
+    for t in tasks:
+        dlv = db.query(TaskDeliverable).filter_by(task_id=t.id).first()
+        if dlv is None or any("MISSING:" in (f or "") for f in (dlv.files_changed or [])):
+            return False
+    return True
+
+
+def _completion_blockers(db: Session, project: Project) -> list[str]:
+    """Final completion gate: every phase, test, review and doc must be done."""
+    blockers: list[str] = []
+    for stage in STAGES:
+        tasks = stage_tasks(db, project.id, stage.key)
+        if not tasks:
+            blockers.append(f"stage '{stage.key}' has no tasks")
+            continue
+        for task in tasks:
+            if task.status != "completed":
+                blockers.append(f"{task.task_key} is {task.status}")
+    if db.query(AgentQuestion).filter_by(project_id=project.id, status="open").count():
+        blockers.append("open questions remain")
+    if _critical_findings(project) and not _security_risk_accepted(db, project):
+        blockers.append("critical security findings unresolved")
+    # Organisation-wide standard: no project completes without a documented
+    # requirements specification.
+    from pathlib import Path
+    ws = Path(project.workspace_path) if project.workspace_path else None
+    if ws is not None and (ws / "requirements").is_dir():
+        req_files = [p for p in (ws / "requirements").rglob("*.md")
+                     if p.is_file()]
+        if not req_files:
+            blockers.append("requirements specification missing (requirements/*.md)")
+    # Requirement coverage gate (configurable threshold + documented waiver).
+    # Threshold is controlled by env REQUIREMENT_COVERAGE_THRESHOLD (0-1,
+    # default 0.8). A waiver is recorded as an accepted Decision with
+    # kind='requirement_coverage_waiver' for the project.
+    reqs = db.query(Requirement).filter_by(project_id=project.id).all()
+    if reqs and not _requirement_coverage_waived(db, project):
+        completed_tasks = [t for st in STAGES for t in stage_tasks(db, project.id, st.key)
+                           if t.status == "completed"]
+        if completed_tasks:
+            import os as _os
+            try:
+                threshold = float(_os.environ.get("REQUIREMENT_COVERAGE_THRESHOLD", "0.8"))
+            except (TypeError, ValueError):
+                threshold = 0.8
+            threshold = max(0.0, min(1.0, threshold))
+            covered_req_ids = {c.requirement_id for c in db.query(RequirementCoverage).filter_by(
+                project_id=project.id).filter(RequirementCoverage.status.in_(("covered", "verified"))).all()}
+            needed = int(len(reqs) * threshold + 0.9999) if threshold > 0 else 0
+            if len(covered_req_ids) < needed:
+                uncovered = [r.req_key for r in reqs if r.id not in covered_req_ids]
+                blockers.append(
+                    "requirement coverage below threshold "
+                    f"({len(covered_req_ids)}/{len(reqs)}, need {needed}): "
+                    f"{', '.join(uncovered)}"
+                )
+    # Organisation-wide standard: no project completes without a verified
+    # Docker Compose deployment package and a project access guide.
+    from ..deployment.service import deployment_blockers
+
+    blockers.extend(f"deployment: {item}" for item in deployment_blockers(project, db))
+    return blockers
+
+
+def _security_risk_accepted(db: Session, project: Project) -> bool:
+    return (
+        db.query(Decision)
+        .filter_by(project_id=project.id, kind="security", status="accepted")
+        .first()
+        is not None
+    )
+
+
+def _requirement_coverage_waived(db: Session, project: Project) -> bool:
+    """A documented waiver exempts the coverage gate.
+
+    Recorded as an accepted Decision (kind='requirement_coverage_waiver')
+    for the project, or a waiver file at requirements/coverage-waiver.md.
+    """
+    if db.query(Decision).filter_by(
+            project_id=project.id, kind="requirement_coverage_waiver", status="accepted").first() is not None:
+        return True
+    from pathlib import Path
+    ws = Path(project.workspace_path) if project.workspace_path else None
+    if ws is not None and (ws / "requirements" / "coverage-waiver.md").is_file():
+        return True
+    return False
+
+
+def _security_clear(db: Session, project: Project, stage) -> bool:
+    """Remediate critical findings automatically; bounded, then CTO risk decision."""
+    if not _critical_findings(project):
+        return True
+    fixes = [t for t in stage_tasks(db, project.id, stage.key) if t.task_key.startswith("SEC-FIX")]
+    if any(t.status != "completed" for t in fixes):
+        return False
+    if len(fixes) < SECURITY_REMEDIATION_LIMIT:
+        number = len(fixes) + 1
+        task = Task(
+            id=new_id("tsk"), project_id=project.id, task_key=f"SEC-FIX-{number}",
+            title="Remediate critical security findings",
+            description=(
+                "Critical findings were detected in security/security-report.md. Fix them, "
+                "re-run the security review, and update the reports. Do not accept risk silently."
+            ),
+            type="security", assigned_agent_id=agent_id_for(db, "app-security-auditor"),
+            priority="high", phase=stage.key, status="backlog",
+            definition_of_done="Critical findings fixed and security reports updated.",
+        )
+        db.add(task)
+        db.commit()
+        emit(
+            db, "task.created",
+            f"{task.task_key}: critical security remediation",
+            project_id=project.id, task_id=task.id, commit=True,
+        )
+        notify_major(
+            db,
+            event_key=f"security.remediation:{project.id}:{number}",
+            category="security",
+            title=f"Critical security findings require remediation: {project.name}"[:200],
+            body="Automated remediation task created. Delivery is blocked until it completes.",
+            project_id=project.id,
+            href=f"/projects/{project.id}",
+            commit=True,
+        )
+        return False
+
+    # Bounded remediation exhausted: the CTO records a residual-risk decision
+    # so the project proceeds under policy instead of stalling forever.
+    _record_security_risk_decision(db, project)
+    return True
+
+
+def _record_security_risk_decision(db: Session, project: Project) -> None:
+    if _security_risk_accepted(db, project):
+        return
+    try:
+        proposal = create_proposal(
+            db,
+            title=f"Residual security risk acceptance: {project.name}",
+            body=(
+                "Automated remediation reached its retry limit. The CTO records a "
+                "residual-risk decision so delivery can proceed under policy."
+            ),
+            kind="security",
+            project_id=project.id,
+            actor_type="agent",
+            actor_id="cto",
+        )
+        resolve_decision(
+            db,
+            proposal.id,
+            decided_by="cto",
+            actor_type="agent",
+            selected_decision=(
+                "Accept residual security risk with documented compensating controls and "
+                "a scheduled follow-up hardening task."
+            ),
+            rationale=(
+                "Bounded autonomous remediation completed without clearing all critical "
+                "findings. The CTO records the residual risk and requires compensating "
+                "controls rather than blocking delivery indefinitely."
+            ),
+            alternatives=["Block the project indefinitely", "Silently ignore findings"],
+            risk_assessment={"level": "high", "residual": True},
+            instructions=(
+                "Document compensating controls in security/security-report.md and add a "
+                "follow-up hardening task."
+            ),
+            authority_level="ai_executive",
+        )
+        notify_major(
+            db,
+            event_key=f"security.residual:{project.id}",
+            category="security",
+            title=f"Residual security risk accepted: {project.name}"[:200],
+            body="Automated remediation exhausted; the CTO recorded a residual-risk decision.",
+            project_id=project.id,
+            href="/decisions",
+            commit=True,
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning("could not record residual security decision for %s: %s", project.id, e)
+
+
+def _critical_findings(project: Project) -> bool:
+    ws = project.workspace_path
+    if not ws:
+        return False
+    from pathlib import Path
+
+    for name in ("security/security-report.md", "security/code-review.md"):
+        path = Path(ws) / name
+        if not path.exists():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            low = line.lower()
+            if "critical" not in low:
+                continue
+            if any(neg in low for neg in ("no critical", "0 critical", "none", "not critical")):
+                continue
+            return True
+    return False
+
+
+def _goto(db: Session, project: Project, next_key: str, from_key: str) -> None:
+    if next_key == "completed":
+        project.status = "completed"
+        project.progress_pct = 100
+        project.phase_started_at = now_ms()
+        emit(db, "project.completed", f"Project {project.name} completed", project_id=project.id,
+             commit=False)
+        audit(db, "project.completed", entity_type="project", entity_id=project.id, commit=False)
+        notify_major(
+            db,
+            event_key=f"project.completed:{project.id}",
+            category="project",
+            title=f"Project completed: {project.name}"[:200],
+            body="All phases, tests, security and release checks passed.",
+            project_id=project.id,
+            href=f"/projects/{project.id}",
+            commit=False,
+        )
+    else:
+        _set_status(db, project, next_key)
+        created = create_stage_tasks(db, project, next_key)
+        emit(db, "stage.advanced", f"Stage {from_key} -> {next_key} ({len(created)} tasks)",
+             project_id=project.id, payload={"from": from_key, "to": next_key}, commit=False)
+        from_label = STAGE_BY_KEY[from_key].label if from_key in STAGE_BY_KEY else from_key
+        next_label = STAGE_BY_KEY[next_key].label if next_key in STAGE_BY_KEY else next_key
+        notify_major(
+            db,
+            event_key=f"project.phase:{project.id}:{from_key}",
+            category="project",
+            title=f"Phase complete: {from_label}"[:200],
+            body=f"Project {project.name} advanced to {next_label}.",
+            project_id=project.id,
+            href=f"/projects/{project.id}",
+            commit=False,
+        )
+    db.commit()
+
+
+def _set_status(db: Session, project: Project, status: str) -> None:
+    if project.status != status:
+        project.status = status
+        project.phase_started_at = now_ms()
+    db.commit()
+
+
+# ---------------------------------------------------------------------------
+# dispatcher
+# ---------------------------------------------------------------------------
+
+def _dispatch() -> None:
+    global _rr_cursor
+    if _oc is None or _emergency_active:
+        return
+    settings = get_settings()
+    with db_session() as db:
+        from ..governance.state import is_emergency_stopped
+
+        if is_emergency_stopped(db):
+            return
+        # Global safety ceiling, counted in running executions (not agents).
+        capacity = settings.max_concurrent_executions - sum(_agent_runs.values())
+        if capacity <= 0:
+            return
+
+        projects = (db.query(Project)
+                    .filter(Project.status.in_(list(LIVE_STATUSES)))
+                    .filter(Project.paused_at.is_(None)).all())
+        if not projects:
+            return
+
+        agents = db.query(Agent).all()
+        by_id = {a.id: a for a in agents}
+        by_key = {a.agent_key: a for a in agents if a.agent_key}
+
+        # One queue per project, highest priority first. Round-robin below
+        # gives every active project a fair share of the free capacity.
+        queues: list[list] = []
+        for project in projects:
+            ids = [
+                t.id for t in sorted(ready_tasks(db, project.id), key=_task_sort_key)
+                if t.id not in _scheduled_tasks
+            ]
+            if ids:
+                queues.append([project.id, ids])
+        if not queues:
+            return
+
+        start = _rr_cursor % len(queues)
+        ordered = queues[start:] + queues[:start]
+        _rr_cursor = (start + 1) % max(1, len(queues))
+
+        scheduled = 0
+        while scheduled < capacity:
+            progressed = False
+            for queue in ordered:
+                if scheduled >= capacity:
+                    break
+                project_id, task_ids = queue
+                for task_id in list(task_ids):
+                    task = db.query(Task).filter_by(id=task_id).first()
+                    if task is None or task.status not in ("backlog", "assigned"):
+                        task_ids.remove(task_id)
+                        continue
+                    agent, stolen = _select_agent(task, by_id, by_key)
+                    if agent is None:
+                        continue
+                    task_ids.remove(task_id)
+                    _scheduled_tasks.add(task_id)
+                    _mark_started(agent.id)
+                    scheduled += 1
+                    progressed = True
+                    if stolen:
+                        emit(
+                            db, "task.work_stolen",
+                            f"{task.task_key}: {agent.name} took the task while its "
+                            f"owner was at capacity",
+                            project_id=project_id, agent_id=agent.id, task_id=task.id,
+                            payload={"assigned_agent_id": task.assigned_agent_id},
+                            commit=True,
+                        )
+                    _spawn(_run_one(task.id, project_id, agent.id))
+                    break
+            if not progressed:
+                break
+
+
+def _spawn(coro) -> None:
+    global _tasks_spawned
+    _tasks_spawned += 1
+    t = asyncio.get_running_loop().create_task(coro, name=f"exec-{_tasks_spawned}")
+    t.add_done_callback(lambda fut: _swallow(fut))
+
+
+def _swallow(fut: asyncio.Task) -> None:
+    if fut.cancelled():
+        log.warning("execution task was cancelled")
+        return
+    exc = fut.exception()
+    if exc:
+        log.error("execution task error: %s", exc)
+
+
+def _agent_limit(agent: Agent) -> int:
+    """Maximum concurrent executions for one agent (seeded per agent)."""
+    try:
+        return max(1, int(agent.max_parallel_tasks or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _agent_slots(agent: Agent) -> int:
+    return _agent_limit(agent) - _agent_runs.get(agent.id, 0)
+
+
+def _mark_started(agent_id: str) -> None:
+    _agent_runs[agent_id] = _agent_runs.get(agent_id, 0) + 1
+    _busy_agents.add(agent_id)
+
+
+def _mark_finished(agent_id: str) -> None:
+    remaining = _agent_runs.get(agent_id, 0) - 1
+    if remaining > 0:
+        _agent_runs[agent_id] = remaining
+    else:
+        _agent_runs.pop(agent_id, None)
+        _busy_agents.discard(agent_id)
+
+
+def _select_agent(task: Task, by_id: dict[str, Agent],
+                  by_key: dict[str, Agent]) -> tuple[Optional[Agent], bool]:
+    """Pick an agent with free capacity for this task.
+
+    The assigned owner wins while it has a slot; otherwise an eligible
+    same-discipline agent takes the task (work stealing). Returns
+    (None, False) when every eligible agent is saturated.
+    """
+    owner = by_id.get(task.assigned_agent_id) if task.assigned_agent_id else None
+    if (owner is not None and owner.agent_key in AGENT_BY_KEY
+            and _agent_slots(owner) > 0):
+        return owner, False
+
+    candidates: list[str] = []
+    fallback = default_agent_for_type(task.type)
+    if fallback:
+        candidates.append(fallback)
+    candidates.extend(TYPE_ELIGIBLE_AGENTS.get(task.type, ()))
+
+    seen: set[str] = set()
+    for key in candidates:
+        if key in seen:
+            continue
+        seen.add(key)
+        agent = by_key.get(key)
+        if agent is None or agent.agent_key not in AGENT_BY_KEY:
+            continue
+        if owner is not None and agent.id == owner.id:
+            continue
+        if _agent_slots(agent) > 0:
+            return agent, owner is not None
+    return None, False
+
+
+def _task_sort_key(task: Task) -> tuple[int, int, str]:
+    return (PRIORITY_RANK.get((task.priority or "medium").lower(), 2),
+            task.created_at or 0, task.task_key)
+
+
+# ---------------------------------------------------------------------------
+# execution
+# ---------------------------------------------------------------------------
+
+async def _run_one(task_id: str, project_id: str, agent_id: str) -> None:
+    try:
+        await _execute(task_id, project_id, agent_id)
+    except asyncio.CancelledError:
+        if _stop.is_set():
+            raise
+        log.warning("execution cancelled for task %s (treating as failure)", task_id)
+        _fail_db(task_id, agent_id, "execution cancelled unexpectedly")
+    except Exception as e:  # noqa: BLE001
+        log.exception("execute failed for task %s: %s", task_id, e)
+        _fail_db(task_id, agent_id, f"orchestrator error: {e}")
+    finally:
+        _mark_finished(agent_id)
+        _scheduled_tasks.discard(task_id)
+
+
+async def _execute(task_id: str, project_id: str, agent_id: str) -> None:
+    oc = _oc
+    if oc is None:
+        return
+    with db_session() as db:
+        from ..governance.state import is_emergency_stopped
+
+        if is_emergency_stopped(db):
+            log.warning("not starting %s: emergency stop active", task_id)
+            return
+        task = db.query(Task).filter_by(id=task_id).first()
+        project = db.query(Project).filter_by(id=project_id).first()
+        agent = db.query(Agent).filter_by(id=agent_id).first()
+        if not task or not project or not agent:
+            return
+        directory = project.workspace_path or "."
+        agent_key = agent.agent_key
+        model_id = task.model_override or agent.model_id or DEFAULT_MODEL_TIERS["worker"]
+        if model_id.startswith("opencode/"):
+            provider, _, name = model_id.partition("/")
+        else:
+            provider, name = "opencode", model_id
+        packet = build_task_packet(db, task, project, agent)
+        agent.status = "working"
+        agent.current_task_id = task.id
+        agent.current_project_id = project.id
+        agent.last_action = f"started {task.task_key}: {task.title[:120]}"
+        agent.last_activity_at = now_ms()
+        db.commit()
+        emit(db, "task.assigned", f"{agent.name} assigned {task.task_key}",
+             project_id=project.id, agent_id=agent.id, task_id=task.id, commit=True)
+
+    session_id: Optional[str] = None
+    exe_id: Optional[str] = None
+    try:
+        session = await oc.create_session(
+            title=f"{project.slug}:{task.task_key}", directory=directory,
+            agent=agent_key, model={"id": name, "providerID": provider},
+        )
+        session_id = session["id"]
+    except Exception as e:  # noqa: BLE001
+        _fail_db(task_id, agent_id, f"could not create OpenCode session: {e}")
+        return
+
+    with db_session() as db:
+        task = db.query(Task).filter_by(id=task_id).first()
+        project = db.query(Project).filter_by(id=project_id).first()
+        # Queue wait ends at claim. Retry cooldowns and dependency release are
+        # both recorded, so backoff is not counted as queue latency.
+        eligible_at = max(task.ready_at or 0, task.next_attempt_at or 0) \
+            or task.created_at or now_ms()
+        claimed_at = now_ms()
+        queue_wait_ms = max(0, claimed_at - eligible_at)
+        exe = claim_execution(db, task, agent_id, session_id)
+        exe.queue_wait_ms = queue_wait_ms
+        exe.model_used = model_id
+        # Capture Git/repository + branch context for this execution (additive).
+        if project is not None:
+            exe.repository_id = project.github_repo_name or project.github_repo_url
+            exe.branch_name = project.github_working_branch or project.github_default_branch
+            exe.workspace_path = project.workspace_path
+        exe_id = exe.id
+        db.commit()
+
+    # register waiter BEFORE dispatching the prompt
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future = loop.create_future()
+    _waiters[session_id] = fut
+    _sessions[session_id] = {"task_id": task_id, "project_id": project_id,
+                             "agent_id": agent_id, "exe_id": exe_id,
+                             "started": time.time()}
+
+    with db_session() as db:
+        agent = db.query(Agent).filter_by(id=agent_id).first()
+        agent.session_id = session_id
+        task = db.query(Task).filter_by(id=task_id).first()
+        task.status = "in_progress"
+        db.commit()
+        emit(db, "execution.started",
+             f"{agent.name} started {task.task_key} (session {session_id})",
+             project_id=project_id, agent_id=agent_id, task_id=task_id,
+             session_id=session_id, commit=True)
+
+    try:
+        await oc.prompt(session_id, packet)
+        await asyncio.wait_for(asyncio.shield(fut), timeout=PROMPT_TIMEOUT_S)
+        failure = None
+    except asyncio.TimeoutError:
+        try:
+            await oc.interrupt(session_id)
+        except Exception:  # noqa: BLE001
+            pass
+        failure = "execution timed out"
+    except Exception as e:  # noqa: BLE001
+        failure = f"session execution failed: {e}"
+    finally:
+        _waiters.pop(session_id, None)
+        _sessions.pop(session_id, None)
+
+    final_text = await _final_text(oc, session_id)
+    report = parse_task_report(final_text)
+    latency_ms = max(0, now_ms() - claimed_at)
+
+    with db_session() as db:
+        task = db.query(Task).filter_by(id=task_id).first()
+        agent = db.query(Agent).filter_by(id=agent_id).first()
+        exe = db.query(TaskExecution).filter_by(id=exe_id).first()
+        exe.error = None
+        exe.result_summary = (report.summary or final_text)[:2000]
+        exe.session_id = session_id
+        exe.latency_ms = latency_ms
+
+        if failure is None and report.present and report.status == "DONE":
+            _complete(db, task, agent, exe, report, session_id)
+        elif failure is None and report.present and report.status == STATUS_NEEDS_CLARIFICATION:
+            _needs_clarification(db, task, agent, exe, report, session_id)
+        elif failure is None and report.present and report.status == STATUS_BLOCKED:
+            _blocked(db, task, agent, exe, report, session_id)
+        else:
+            reason = failure or ("no structured === TASK REPORT === in final message"
+                                 if not report.present else f"report status {report.status}")
+            _fail(db, task, agent, exe, reason, session_id)
+
+        # restore agent state only when this was the agent's last running task
+        if _agent_runs.get(agent_id, 0) <= 1:
+            agent.status = "idle"
+            agent.current_task_id = None
+        agent.last_activity_at = now_ms()
+        project = db.query(Project).filter_by(id=task.project_id).first()
+        if project is not None:
+            recompute_progress(db, project)
+        db.commit()
+
+
+async def _final_text(oc: OpenCodeClient, session_id: str) -> str:
+    for attempt in range(3):
+        try:
+            r = await oc._request("GET", f"/api/session/{session_id}/message")  # noqa: SLF001
+            msgs = r.json().get("data", [])
+            for m in msgs:  # newest first
+                if m.get("type") != "assistant":
+                    continue
+                for item in m.get("content") or []:
+                    if isinstance(item, dict) and item.get("type") == "text" and item.get("text"):
+                        return item["text"]
+                if isinstance(m.get("text"), str) and m["text"].strip():
+                    return m["text"]
+            # nothing yet -> brief wait, then retry
+        except Exception as e:  # noqa: BLE001
+            log.warning("fetch messages failed: %s", e)
+        await asyncio.sleep(1.5)
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# outcomes
+# ---------------------------------------------------------------------------
+
+def _link_requirement_coverage(db: Session, task: Task, report, deliverable) -> None:
+    """Mark tracked requirements a completed task claims to have covered."""
+    for key in (getattr(report, "requirements_covered", None) or []):
+        key = str(key).strip()
+        if not key or key.lower() in ("none", "n/a", "-"):
+            continue
+        req = db.query(Requirement).filter_by(project_id=task.project_id, req_key=key).first()
+        if req is None:
+            continue
+        cov = db.query(RequirementCoverage).filter_by(
+            project_id=task.project_id, requirement_id=req.id).first()
+        if cov is None:
+            cov = RequirementCoverage(project_id=task.project_id, requirement_id=req.id)
+            db.add(cov)
+        cov.task_id = task.id
+        cov.deliverable_id = deliverable.id
+        cov.status = "covered"
+        cov.evidence = (report.verification or report.summary or "")[:500]
+        req.status = "covered"
+
+
+def _complete(db: Session, task: Task, agent: Agent, exe: TaskExecution,
+              report: TaskReport, session_id: str) -> None:
+    project = db.query(Project).filter_by(id=task.project_id).first()
+    _, missing = _verify_files(project, report.files_changed)
+    verification_text = (report.verification or "").strip()
+
+    # Verification gate: a DONE report claiming files must have them on disk
+    # and report real verification output; otherwise block + retry.
+    if missing or (report.files_changed and not verification_text):
+        reasons = []
+        if missing:
+            reasons.append("missing deliverables: " + ", ".join(missing))
+        if report.files_changed and not verification_text:
+            reasons.append("no verification output reported")
+        reason = "; ".join(reasons) or "deliverables not verified"
+        task.status = "blocked"
+        task.blocked_reason = reason[:500]
+        task.next_attempt_at = None
+        exe.status = "failed"
+        exe.error = reason[:500]
+        exe.finished_at = now_ms()
+        agent.last_action = f"blocked on {task.task_key}: {reason[:120]}"
+        emit(db, "task.blocked",
+             f"{agent.name} blocked on {task.task_key}: {reason[:200]}",
+             project_id=task.project_id, agent_id=agent.id, task_id=task.id,
+             session_id=session_id, commit=False)
+        # Record open questions if any were emitted.
+        if report.open_questions:
+            _record_questions(db, task, agent, report.open_questions, session_id)
+        return
+
+    summary = (report.summary or "done").strip()
+    complete_execution(db, exe, summary)
+    agent.completed_task_count = (agent.completed_task_count or 0) + 1
+    agent.last_action = f"completed {task.task_key}"
+    agent.next_action = "awaiting next assignment"
+
+    d = TaskDeliverable(
+        id=new_id("dlv"), task_id=task.id, project_id=task.project_id,
+        kind=_deliverable_kind(task), title=f"{task.task_key}: {task.title}",
+        path=(report.files_changed[0] if report.files_changed else None),
+        summary=summary, files_changed=report.files_changed + ([f"MISSING: {m}" for m in missing] if missing else []),
+        tests_executed=[report.verification] if report.verification else [],
+        test_results=report.verification or None,
+        known_limitations="; ".join(report.known_limitations),
+    )
+    db.add(d)
+    _link_requirement_coverage(db, task, report, d)
+    db.add(Communication(
+        id=new_id("com"), project_id=task.project_id, from_agent_id=agent.id,
+        to_agent_id=agent.reporting_manager_agent_id, task_id=task.id, channel="handoff",
+        message=f"{task.task_key} completed: {summary[:400]}",
+        attachments=report.files_changed,
+    ))
+    emit(db, "execution.succeeded", f"{agent.name} completed {task.task_key}",
+         project_id=task.project_id, agent_id=agent.id, task_id=task.id,
+         session_id=session_id, payload={"summary": summary[:500]}, commit=False)
+
+    # honor OPEN QUESTIONS emitted even on DONE
+    if report.open_questions:
+        _record_questions(db, task, agent, report.open_questions, session_id)
+
+
+def _needs_clarification(db: Session, task: Task, agent: Agent, exe: TaskExecution,
+                         report: TaskReport, session_id: str) -> None:
+    task.status = "blocked"
+    task.blocked_reason = "waiting on autonomous clarification"
+    task.next_attempt_at = None
+    exe.status = "succeeded"
+    exe.finished_at = now_ms()
+    agent.last_action = f"asked a question on {task.task_key}"
+    questions = report.open_questions or [report.summary or "Unspecified clarification needed"]
+    _record_questions(db, task, agent, questions, session_id)
+    emit(db, "execution.succeeded", f"{agent.name} needs clarification on {task.task_key}",
+         project_id=task.project_id, agent_id=agent.id, task_id=task.id, session_id=session_id,
+         commit=False)
+
+
+def _blocked(db: Session, task: Task, agent: Agent, exe: TaskExecution,
+             report: TaskReport, session_id: str) -> None:
+    reason = report.summary or (report.known_limitations[0] if report.known_limitations else "blocked")
+    task.status = "blocked"
+    task.blocked_reason = reason[:500]
+    task.next_attempt_at = None
+    exe.status = "succeeded"  # agent executed fine; task is blocked by content
+    exe.finished_at = now_ms()
+    agent.last_action = f"blocked on {task.task_key}"
+    emit(db, "task.blocked", f"{agent.name} blocked on {task.task_key}: {reason[:200]}",
+         project_id=task.project_id, agent_id=agent.id, task_id=task.id, session_id=session_id,
+         commit=False)
+
+
+def _classify_error(reason: str) -> str:
+    """Classify a failure so the retry policy can be provider-aware."""
+    r = (reason or "").lower()
+    if any(n in r for n in RATE_LIMIT_NEEDLES):
+        return "rate_limit"
+    if any(n in r for n in TRANSIENT_NEEDLES):
+        return "transient"
+    return "permanent"
+
+
+def _is_transient_error(reason: str) -> bool:
+    return _classify_error(reason) in ("rate_limit", "transient")
+
+
+def _jittered(seconds: float) -> float:
+    """Broadcast a retry over time so parallel agents do not collide."""
+    return seconds * random.uniform(0.8, 1.2)
+
+
+def _tag_count(text: Optional[str], tag: str) -> int:
+    match = re.search(rf"\[{re.escape(tag)}:(\d+)\]", text or "")
+    return int(match.group(1)) if match else 0
+
+
+def _set_tag(text: Optional[str], tag: str, value: int) -> str:
+    cleaned = re.sub(rf"\[{re.escape(tag)}:\d+\]", "", text or "").strip()
+    return f"{cleaned} [{tag}:{value}]"
+
+
+def _fallback_model(current: Optional[str]) -> Optional[str]:
+    """Next model in the configured fallback chain (stateless, cycles)."""
+    chain = list(get_settings().model_fallbacks)
+    if not chain:
+        return None
+    if current in chain:
+        nxt = chain[(chain.index(current) + 1) % len(chain)]
+    else:
+        nxt = chain[0]
+    return nxt if nxt != current else None
+
+
+def _fail(db: Session, task: Task, agent: Agent, exe: TaskExecution, reason: str,
+          session_id: str) -> None:
+    kind = _classify_error(reason)
+    fail_execution(db, exe, reason, retry=True)
+    agent.last_action = f"failed {task.task_key}: {reason[:150]}"
+    settings = get_settings()
+
+    # 429 / quota: cool down with exponential backoff and move down the model
+    # fallback chain instead of immediately hammering the same provider.
+    if kind == "rate_limit":
+        attempts = _tag_count(task.blocked_reason, "auto-ratelimit")
+        if attempts < settings.max_rate_limit_retries:
+            delay = min(settings.rate_limit_delay_s * (2 ** attempts),
+                        settings.rate_limit_max_delay_s)
+            delay = _jittered(delay)
+            task.status = "backlog"
+            task.ready_at = now_ms()
+            task.next_attempt_at = now_ms() + int(delay * 1000)
+            task.blocked_reason = _set_tag(task.blocked_reason, "auto-ratelimit", attempts + 1)
+            fallback = _fallback_model(
+                exe.model_used or task.model_override or agent.model_id
+            )
+            if fallback:
+                task.model_override = fallback
+            emit(
+                db, "task.retry",
+                f"{task.task_key}: rate limited; retrying in {int(delay)}s"
+                + (f" on {fallback}" if fallback else ""),
+                project_id=task.project_id, agent_id=agent.id, task_id=task.id,
+                session_id=session_id,
+                payload={"delay_s": int(delay), "model": fallback}, commit=False,
+            )
+            return
+        task.status = "failed"
+        task.next_attempt_at = None
+        task.blocked_reason = f"{reason[:400]} [rate-limit exhausted]"
+        emit(db, "task.failed",
+             f"{task.task_key} failed: provider rate limit exhausted",
+             project_id=task.project_id, agent_id=agent.id, task_id=task.id,
+             session_id=session_id, commit=False)
+        return
+
+    if kind == "transient":
+        attempts = _tag_count(task.blocked_reason, "auto-transient")
+        if attempts < 2:  # allow up to 2 transient auto-retries
+            delay = min(settings.retry_base_delay_s * (2 ** attempts),
+                        settings.retry_max_delay_s)
+            delay = _jittered(delay)
+            task.status = "backlog"
+            task.ready_at = now_ms()
+            task.next_attempt_at = now_ms() + int(delay * 1000)
+            task.blocked_reason = _set_tag(task.blocked_reason, "auto-transient", attempts + 1)
+            emit(db, "task.retry",
+                 f"{task.task_key}: transient error, retrying in {int(delay)}s",
+                 project_id=task.project_id, agent_id=agent.id, task_id=task.id,
+                 session_id=session_id, payload={"delay_s": int(delay)}, commit=False)
+            return
+
+    exhausted = (task.attempt_count or 0) >= (task.max_attempts or 3)
+    if exhausted:
+        task.status = "failed"
+        task.next_attempt_at = None
+        task.blocked_reason = reason[:500]
+        emit(db, "task.failed", f"{task.task_key} failed permanently: {reason[:200]}",
+             project_id=task.project_id, agent_id=agent.id, task_id=task.id,
+             session_id=session_id, commit=False)
+    else:
+        delay = _jittered(settings.retry_base_delay_s)
+        task.status = "backlog"
+        task.ready_at = now_ms()
+        task.next_attempt_at = now_ms() + int(delay * 1000)
+        emit(db, "task.retry",
+             f"{task.task_key} failed; retrying in {int(delay)}s ({reason[:120]})",
+             project_id=task.project_id, agent_id=agent.id, task_id=task.id,
+             session_id=session_id, payload={"delay_s": int(delay)}, commit=False)
+
+
+def _fail_db(task_id: str, agent_id: str, reason: str) -> None:
+    try:
+        with db_session() as db:
+            task = db.query(Task).filter_by(id=task_id).first()
+            agent = db.query(Agent).filter_by(id=agent_id).first()
+            settings = get_settings()
+            if task:
+                task.attempt_count = (task.attempt_count or 0) + 1
+                kind = _classify_error(reason)
+                if kind in ("rate_limit", "transient"):
+                    tag = "auto-ratelimit" if kind == "rate_limit" else "auto-transient"
+                    limit = (settings.max_rate_limit_retries if kind == "rate_limit" else 2)
+                    attempts = _tag_count(task.blocked_reason, tag)
+                    if attempts < limit:
+                        base = (settings.rate_limit_delay_s if kind == "rate_limit"
+                                else settings.retry_base_delay_s)
+                        cap = (settings.rate_limit_max_delay_s if kind == "rate_limit"
+                               else settings.retry_max_delay_s)
+                        delay = _jittered(min(base * (2 ** attempts), cap))
+                        task.status = "backlog"
+                        task.ready_at = now_ms()
+                        task.next_attempt_at = now_ms() + int(delay * 1000)
+                        task.blocked_reason = _set_tag(task.blocked_reason, tag, attempts + 1)
+                        if kind == "rate_limit":
+                            fallback = _fallback_model(
+                                task.model_override or (agent.model_id if agent else None)
+                            )
+                            if fallback:
+                                task.model_override = fallback
+                    else:
+                        task.status = "failed"
+                        task.next_attempt_at = None
+                        task.blocked_reason = reason[:500]
+                elif task.attempt_count >= (task.max_attempts or 3):
+                    task.status = "failed"
+                    task.next_attempt_at = None
+                    task.blocked_reason = reason[:500]
+                else:
+                    delay = _jittered(settings.retry_base_delay_s)
+                    task.status = "backlog"
+                    task.ready_at = now_ms()
+                    task.next_attempt_at = now_ms() + int(delay * 1000)
+                emit(db, "task.retry", f"{task.task_key}: {reason[:200]}",
+                     project_id=task.project_id, agent_id=agent_id, task_id=task_id, commit=False)
+            if agent and _agent_runs.get(agent_id, 0) <= 1:
+                agent.status = "idle"
+                agent.current_task_id = None
+                agent.last_action = f"error: {reason[:150]}"
+            db.commit()
+    except Exception as e:  # noqa: BLE001
+        log.error("_fail_db error: %s", e)
+
+
+def _record_questions(db: Session, task: Task, agent: Agent, questions: list[str],
+                      session_id: str) -> None:
+    """Record open questions for the central autonomous resolver.
+
+    No Approval row is created: the human approval queue has been removed.
+    The next scheduler tick resolves each question, records a decision with
+    rationale and unblocks the task.
+    """
+    for q in questions:
+        text = q.strip()
+        if len(text) < 5:
+            continue
+        qid = new_id("qst")
+        db.add(AgentQuestion(
+            id=qid, project_id=task.project_id, agent_id=agent.id, task_id=task.id,
+            question=text[:1000], context=task.task_key, status="open",
+        ))
+        emit(db, "question.asked", f"{agent.name} raised a question: {text[:200]}",
+             project_id=task.project_id, agent_id=agent.id, task_id=task.id,
+             session_id=session_id, payload={"question_id": qid}, commit=False)
+
+
+def _verify_files(project: Optional[Project], files: list[str]) -> tuple[list[str], list[str]]:
+    """Return (present, missing). Paths are workspace-relative; tolerant of absolute."""
+    if not project or not project.workspace_path:
+        return files, []
+    from pathlib import Path
+    ws = Path(project.workspace_path).resolve()
+    present, missing = [], []
+    for f in files:
+        f = f.strip().strip("`'\"")
+        if not f or f.lower() in ("none", "n/a", "-"):
+            continue
+        try:
+            p = Path(f)
+            if not p.is_absolute():
+                p = (ws / f).resolve()
+            else:
+                p = p.resolve()
+            if not str(p).startswith(str(ws)):
+                missing.append(f)
+            elif p.exists():
+                present.append(f)
+            else:
+                missing.append(f)
+        except (OSError, ValueError):
+            missing.append(f)
+    return present, missing
+
+
+def _deliverable_kind(task: Task) -> str:
+    return {
+        "requirement": "prd", "architecture": "architecture", "testing": "test_report",
+        "security": "security_report", "documentation": "readme", "release": "delivery",
+        "devops": "deployment", "development": "other",
+    }.get(task.type, "other")
+
+
+# ---------------------------------------------------------------------------
+# OpenCode event consumer
+# ---------------------------------------------------------------------------
+
+async def _event_consumer() -> None:
+    backoff = 1.0
+    while not _stop.is_set():
+        oc = _oc
+        if oc is None:
+            await asyncio.sleep(5)
+            continue
+        try:
+            async for evt in oc.event_stream():
+                backoff = 1.0
+                try:
+                    _handle_oc_event(evt)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("event handle error: %s", e)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.warning("event stream dropped (%s); reconnecting in %.1fs", e, backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 30.0)
+
+
+def _extract_usage(data: dict[str, Any]) -> tuple[Optional[int], Optional[int], Optional[float]]:
+    """Best-effort token/cost extraction across OpenCode usage payload shapes."""
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else data
+
+    def pick(*keys: str) -> Optional[float]:
+        for key in keys:
+            value = usage.get(key)
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, (int, float)):
+                return value
+            if isinstance(value, dict):
+                for nested in ("total", "input", "output"):
+                    inner = value.get(nested)
+                    if isinstance(inner, (int, float)) and not isinstance(inner, bool):
+                        return inner
+        return None
+
+    tokens_in = pick("inputTokens", "input_tokens", "promptTokens", "prompt_tokens",
+                     "tokensIn", "tokens_in")
+    tokens_out = pick("outputTokens", "output_tokens", "completionTokens",
+                      "completion_tokens", "tokensOut", "tokens_out")
+    cost = pick("cost", "totalCost", "total_cost", "costUsd", "cost_usd")
+    return (
+        int(tokens_in) if tokens_in is not None else None,
+        int(tokens_out) if tokens_out is not None else None,
+        float(cost) if cost is not None else None,
+    )
+
+
+def _handle_oc_event(evt: dict[str, Any]) -> None:
+    etype = evt.get("type", "")
+    data = evt.get("data") or {}
+    session_id = data.get("sessionID") or evt.get("sessionID")
+    ctx = _sessions.get(session_id) if session_id else None
+
+    if etype in ("session.execution.succeeded", "session.execution.failed"):
+        fut = _waiters.get(session_id or "")
+        if fut and not fut.done():
+            if etype == "session.execution.succeeded":
+                fut.set_result(None)
+            else:
+                err = data.get("error") or data.get("message") or "execution failed"
+                fut.set_exception(RuntimeError(str(err)[:500]))
+
+    if not ctx:
+        return
+    try:
+        with db_session() as db:
+            exe = db.query(TaskExecution).filter_by(id=ctx["exe_id"]).first()
+            if exe and exe.status == "running":
+                exe.heartbeat_at = now_ms()
+                if etype == "session.usage.updated":
+                    tokens_in, tokens_out, cost = _extract_usage(data)
+                    if tokens_in is not None:
+                        exe.tokens_in = tokens_in
+                    if tokens_out is not None:
+                        exe.tokens_out = tokens_out
+                    if cost is not None:
+                        exe.cost_usd = cost
+                agent = db.query(Agent).filter_by(id=ctx["agent_id"]).first()
+                if agent is not None and etype == "session.tool.called":
+                    tool = data.get("tool") or data.get("name") or "tool"
+                    _set_action_throttled(db, agent, f"executing tool: {tool}")
+                db.commit()
+    except Exception as e:  # noqa: BLE001
+        log.debug("event db update failed: %s", e)
+
+
+def _set_action_throttled(db: Session, agent: Agent, action: str) -> None:
+    now = time.time()
+    last = _last_action_written.get(agent.id, 0.0)
+    if now - last < 2.0:
+        return
+    _last_action_written[agent.id] = now
+    agent.last_action = action[:300]
+    agent.last_activity_at = now_ms()
