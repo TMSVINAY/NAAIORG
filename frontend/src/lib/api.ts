@@ -166,5 +166,56 @@ export const escalateStaleQuestions = (timeout_s?: number) =>
 export const getActivity = (params: Record<string, unknown> = {}) => get<any[]>(`/api/activity${qs(params)}`);
 export const ACTIVITY_STREAM = "/api/stream";
 
+/* --------------------------------------------------- post-deployment tickets */
+export const getPostDeploymentOverview = (organisationId?: string) =>
+  get(`/api/post-deployment/overview${qs({ organisation_id: organisationId })}`);
+export const getProjectPostDeployment = (projectId: string) =>
+  get(`/api/projects/${projectId}/post-deployment`);
+export const updateProjectReview = (projectId: string, body: unknown) =>
+  post(`/api/projects/${projectId}/review`, body);
+export const getTickets = (params: Record<string, unknown> = {}) => get<any[]>(`/api/tickets${qs(params)}`);
+export const getTicket = (ticketKey: string) => get(`/api/tickets/${encodeURIComponent(ticketKey)}`);
+export const createTicket = (projectId: string, body: unknown) =>
+  post(`/api/projects/${projectId}/tickets`, body);
+export const updateTicketStatus = (ticketKey: string, status: string, note = "") =>
+  post(`/api/tickets/${encodeURIComponent(ticketKey)}/status`, { status, note });
+export const startTicketWorkflow = (ticketKey: string) =>
+  post(`/api/tickets/${encodeURIComponent(ticketKey)}/workflow`, {});
+export const verifyTicket = (ticketKey: string, body: unknown) =>
+  post(`/api/tickets/${encodeURIComponent(ticketKey)}/verify`, body);
+export const resolveTicket = (ticketKey: string, resolution: string) =>
+  post(`/api/tickets/${encodeURIComponent(ticketKey)}/resolve`, { resolution });
+export const closeTicket = (ticketKey: string) =>
+  post(`/api/tickets/${encodeURIComponent(ticketKey)}/close`, {});
+export const reopenTicket = (ticketKey: string, reason: string) =>
+  post(`/api/tickets/${encodeURIComponent(ticketKey)}/reopen`, { reason });
+export const rejectTicket = (ticketKey: string, reason: string) =>
+  post(`/api/tickets/${encodeURIComponent(ticketKey)}/reject`, { reason });
+export const recordTicketRootCause = (ticketKey: string, category: string, rootCause: string) =>
+  post(`/api/tickets/${encodeURIComponent(ticketKey)}/root-cause`,
+    { category, root_cause: rootCause });
+export const deployTicket = (ticketKey: string) =>
+  post(`/api/tickets/${encodeURIComponent(ticketKey)}/deploy`, {});
+export const recordTicketDeployment = (ticketKey: string, body: unknown) =>
+  post(`/api/tickets/${encodeURIComponent(ticketKey)}/deployments`, body);
+export const rollbackTicket = (ticketKey: string) =>
+  post(`/api/tickets/${encodeURIComponent(ticketKey)}/rollback`, {});
+export const uploadTicketAttachments = (ticketKey: string, files: File[]) => {
+  const fd = new FormData();
+  for (const f of files) fd.append("files", f, f.name);
+  return api(`/api/tickets/${encodeURIComponent(ticketKey)}/attachments`,
+    { method: "POST", body: fd, isForm: true });
+};
+export const ticketAttachmentUrl = (ticketKey: string, storedName: string) =>
+  `/api/tickets/${encodeURIComponent(ticketKey)}/attachments/${encodeURIComponent(storedName)}`;
+
+/* ------------------------------------------------------------ ui references */
+export const getProjectUiReferences = (projectId: string) =>
+  get(`/api/projects/${projectId}/ui-references`);
+export const rescanProjectUiReferences = (projectId: string) =>
+  post(`/api/projects/${projectId}/ui-references/rescan`, {});
+export const projectUiReferenceUrl = (projectId: string, path: string) =>
+  `/api/projects/${projectId}/ui-reference-file?path=${encodeURIComponent(path)}`;
+
 /* --------------------------------------------------------------- metrics */
 export const getDispatchMetrics = (hours = 24) => get(`/api/metrics/dispatch?hours=${hours}`);

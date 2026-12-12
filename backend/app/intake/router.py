@@ -19,7 +19,15 @@ from ..models import (GitHubActivity, Project, ProjectDocument, ProjectPhase,
                       Requirement, RequirementCoverage, new_id, now_ms)
 from ..orchestrator.stages import create_stage_tasks
 from ..projects.actions import can_pause_project, can_resume_project
-from .extract import SUPPORTED_EXTS, extract_text
+from .extract import IMAGE_EXTS, SUPPORTED_EXTS, extract_text
+from .ui_references import (
+    extract_embedded_images,
+    reference_payload,
+    scan_workspace_references,
+    sync_references,
+    save_uploaded_image,
+    REFERENCES_DIR,
+)
 from .workspace import allowed_roots, is_within, validate_target_directory
 
 router = APIRouter(tags=["intake"])
@@ -226,6 +234,7 @@ async def upload_documents(project_id: str, files: list[UploadFile] = File(...),
     ext_dir.mkdir(parents=True, exist_ok=True)
 
     results = []
+    ui_references: list[str] = []
     for f in files:
         name = _safe_name(f.filename or "document")
         raw = await f.read()
@@ -234,6 +243,18 @@ async def upload_documents(project_id: str, files: list[UploadFile] = File(...),
                             "error": f"file too large (max {MAX_UPLOAD_BYTES // (1024*1024)} MB)"})
             continue
         ext = Path(name).suffix.lower()
+        # A directly uploaded image is a UI reference, not a requirement document.
+        if ext in IMAGE_EXTS:
+            item = save_uploaded_image(name, raw, ws)
+            sync_references(ws, [item])
+            ui_references.append(item["path"])
+            results.append({
+                "ok": True, "filename": Path(item["path"]).name, "kind": "ui_reference",
+                "path": item["path"], "bytes": len(raw), "extracted_chars": 0, "warnings": [],
+            })
+            emit(db, "ui_reference.uploaded", f"UI reference image uploaded: {item['path']}",
+                 project_id=project.id, payload={"path": item["path"]}, commit=True)
+            continue
         warnings: list[str] = []
         if ext and ext not in SUPPORTED_EXTS:
             warnings.append(f"unsupported type '{ext}'; stored without extraction")
@@ -273,6 +294,11 @@ async def upload_documents(project_id: str, files: list[UploadFile] = File(...),
             "path": doc.path, "bytes": len(raw), "extracted_chars": len(text),
             "preview": text[:800], "warnings": warnings,
         })
+        # Screenshots and mockups embedded in the document are preserved too.
+        for item in extract_embedded_images(name, raw, ws):
+            sync_references(ws, [item])
+            if item["path"] not in ui_references:
+                ui_references.append(item["path"])
     # mark project requirement processing
     has_text = any(r.get("ok") and (r.get("extracted_chars") or 0) > 0 for r in results)
     project.requirement_doc_name = next((r.get("filename") for r in results if r.get("ok")), project.requirement_doc_name)
@@ -280,7 +306,7 @@ async def upload_documents(project_id: str, files: list[UploadFile] = File(...),
     db.commit()
     audit(db, "documents.uploaded", entity_type="project", entity_id=project.id,
           after={"count": sum(1 for r in results if r.get("ok"))}, commit=True)
-    return {"project_id": project.id, "results": results}
+    return {"project_id": project.id, "results": results, "ui_references": ui_references}
 
 
 @router.get("/api/projects/{project_id}/documents")
@@ -603,6 +629,49 @@ def list_requirements(project_id: str, db: Session = Depends(get_db)):
             } for c in covs],
         })
     return {"project_id": project_id, "count": len(out), "requirements": out}
+
+
+@router.get("/api/projects/{project_id}/ui-references")
+def project_ui_references(project_id: str, db: Session = Depends(get_db)):
+    project = db.query(Project).filter_by(id=project_id).first()
+    if not project or not project.workspace_path:
+        raise HTTPException(404, "project not found")
+    return reference_payload(Path(project.workspace_path))
+
+
+@router.post("/api/projects/{project_id}/ui-references/rescan")
+def rescan_project_ui_references(project_id: str, db: Session = Depends(get_db)):
+    project = db.query(Project).filter_by(id=project_id).first()
+    if not project or not project.workspace_path:
+        raise HTTPException(404, "project not found")
+    ws = Path(project.workspace_path)
+    sync_references(ws, scan_workspace_references(ws))
+    return reference_payload(ws)
+
+
+@router.get("/api/projects/{project_id}/ui-reference-file")
+def project_ui_reference_file(project_id: str, path: str, db: Session = Depends(get_db)):
+    """Serve a preserved reference image. Only images under requirements/images."""
+    project = db.query(Project).filter_by(id=project_id).first()
+    if not project or not project.workspace_path:
+        raise HTTPException(404, "project not found")
+    ws = Path(project.workspace_path).resolve()
+    target = (ws / path).resolve()
+    images_root = (ws / REFERENCES_DIR).resolve()
+    if not is_within(images_root, target) or not is_within(ws, target):
+        raise HTTPException(403, "path outside the UI reference directory")
+    if target.suffix.lower() not in IMAGE_EXTS:
+        raise HTTPException(403, "only reference images can be served")
+    if not target.exists() or not target.is_file():
+        raise HTTPException(404, "file not found")
+    return Response(content=target.read_bytes(), media_type=_image_media_type(target.suffix.lower()))
+
+
+def _image_media_type(suffix: str) -> str:
+    return {
+        ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+        ".gif": "image/gif", ".webp": "image/webp", ".svg": "image/svg+xml",
+    }.get(suffix, "application/octet-stream")
 
 
 @router.get("/api/projects/{project_id}/requirements/coverage")

@@ -141,7 +141,23 @@ def _serialize(db: Session, p: Project, detail: bool = False) -> dict[str, Any]:
         from ..models import AgentQuestion
         d["open_questions"] = (db.query(AgentQuestion)
                                .filter_by(project_id=p.id, status="open").count())
+        d["post_deployment"] = _post_deployment_summary(db, p)
     return d
+
+
+def _post_deployment_summary(db: Session, project: Project) -> dict[str, Any]:
+    """Delivery record + maintenance state; never changes project status."""
+    from ..models import PostDeploymentReview, Ticket
+    from ..tickets import service as ticket_service
+
+    review = db.query(PostDeploymentReview).filter_by(project_id=project.id).first()
+    tickets = db.query(Ticket).filter_by(project_id=project.id).all()
+    return {
+        "available": project.status == "completed",
+        "review_status": review.status if review else "pending",
+        "maintenance_status": ticket_service.maintenance_status(tickets),
+        "ticket_counts": ticket_service.ticket_counts(db, project.id, tickets),
+    }
 
 
 def _phase_rows(db: Session, project_id: str) -> list[dict[str, Any]]:

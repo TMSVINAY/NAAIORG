@@ -29,6 +29,7 @@ from .projects.router import router as projects_router
 from .deployment.router import router as deployment_router
 from .git.router import router as git_router
 from .tasks.router import router as tasks_router
+from .tickets.router import router as tickets_router
 from .approvals.router import router as approvals_router
 from .intake.router import router as intake_router
 from .questions import router as questions_router
@@ -94,6 +95,7 @@ def create_app() -> FastAPI:
     app.include_router(deployment_router)
     app.include_router(git_router)
     app.include_router(tasks_router)
+    app.include_router(tickets_router)
     app.include_router(approvals_router)
     app.include_router(intake_router)
     app.include_router(questions_router)

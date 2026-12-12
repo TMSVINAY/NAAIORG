@@ -21,6 +21,8 @@ import {
 } from "../components/ui";
 import { AgentCard, DecisionCard, FileList as DomainFileList, ProjectActions } from "../components/cards";
 import { TaskDrawer } from "../components/TaskDrawer";
+import { ProjectPostDeploymentPanel } from "../components/postDeployment";
+import { UiReferencePanel } from "../components/uiReferences";
 import { isProjectReadOnly } from "../utils/projectActions.js";
 
 const TABS = [
@@ -29,6 +31,7 @@ const TABS = [
   { key: "phases", label: "Phases" },
   { key: "repository", label: "Repository" },
   { key: "deployment", label: "Deployment" },
+  { key: "post-deployment", label: "Post-deployment" },
   { key: "architecture", label: "Architecture" },
   { key: "discussion", label: "Discussion" },
   { key: "tasks", label: "Tasks" },
@@ -56,11 +59,16 @@ export default function ProjectDetail() {
   const agents = useLive(["agents"], () => getAgents().catch(() => []), 15000);
   const github = useLive(["project-github", id], () => getProjectGitHub(id).catch(() => null), 15000);
 
-  const [tab, setTab] = useState(location.hash === "#discussion" ? "discussion" : "overview");
+  const [tab, setTab] = useState(
+    location.hash === "#discussion" ? "discussion"
+      : location.hash === "#post-deployment" ? "post-deployment"
+      : "overview",
+  );
   const [selectedTask, setSelectedTask] = useState<any>(null);
   const [preview, setPreview] = useState<string | null>(null);
 
   useEffect(() => { if (location.hash === "#discussion") setTab("discussion"); }, [location.hash]);
+  useEffect(() => { if (location.hash === "#post-deployment") setTab("post-deployment"); }, [location.hash]);
 
   const p = project.data as any;
   if (project.isLoading && !p) return <LoadingState rows={10} />;
@@ -268,6 +276,7 @@ export default function ProjectDetail() {
             })()}
           </div>
         </Card>
+        <UiReferencePanel projectId={id} />
         </>
       ) : null}
 
@@ -361,6 +370,10 @@ export default function ProjectDetail() {
       {tab === "repository" ? <BranchPanel projectId={id} onChanged={() => { project.refetch(); github.refetch(); }} /> : null}
 
       {tab === "deployment" ? <DeploymentPanel projectId={id} /> : null}
+
+      {tab === "post-deployment" ? (
+        <ProjectPostDeploymentPanel projectId={id} project={p} onOpenTab={setTab} />
+      ) : null}
 
       {tab === "architecture" ? (
         <Card>

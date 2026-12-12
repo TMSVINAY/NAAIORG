@@ -18,6 +18,25 @@ WORKSPACE_DIRS = (
 )
 
 
+def _ui_reference_block(ws: Path) -> str:
+    """Reference images that must be analysed before any UI work."""
+    from ..intake.ui_references import INVENTORY_PATH, MAPPING_PATH, load_manifest
+
+    rows = load_manifest(ws).get("references") or []
+    if not rows:
+        return ""
+    lines = [
+        f"- {row.get('id')} {row.get('path')} (source: {row.get('source')})"
+        for row in rows[:40]
+    ]
+    return (
+        "UI REFERENCE IMAGES (mandatory — these are requirements, not decorations):\n"
+        + "\n".join(lines)
+        + f"\n- Analyse every image before building UI. Keep the originals unchanged.\n"
+        + f"- Fill in the Image-to-Page Mapping in {MAPPING_PATH} (inventory: {INVENTORY_PATH}).\n\n"
+    )
+
+
 def build_task_packet(db: Session, task: Task, project: Project, agent: Agent) -> str:
     spec = AGENT_BY_KEY.get(agent.agent_key)
     scope = ", ".join(spec.write_scope) if spec and spec.write_scope else "(no write access)"
@@ -80,7 +99,7 @@ DEPS:
 REFS (read only relevant):
 {refs_txt}
 
-REQUIREMENTS (tracked; report REQ keys covered in REQUIREMENTS COVERED):
+{_ui_reference_block(ws)}REQUIREMENTS (tracked; report REQ keys covered in REQUIREMENTS COVERED):
 {reqs_txt}
 
 CEO/CTO ANSWERS (binding):

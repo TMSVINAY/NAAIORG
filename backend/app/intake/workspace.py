@@ -30,6 +30,12 @@ You are one agent; the orchestrator assigns you tasks; the CEO (human) approves 
   QUESTIONS. Never claim a test passed unless you ran it. Never read `.env`.
 - End every task with the exact `=== TASK REPORT ===` block required by your agent definition.
 
+## UI reference images (mandatory)
+- Reference images are requirements, not decorative attachments.
+- Analyse every image under `requirements/images/` before writing any UI or frontend code.
+- Never replace a detailed reference with a generic template; reproduce the real layout.
+- Complete `requirements/ui-reference-map.md` before frontend implementation starts.
+
 ## Folders
 - `requirements/` — original CEO documents + extracted text (+ `srs-draft.md`, `srs.md`)
 - `product-management/` — scope, roadmap
