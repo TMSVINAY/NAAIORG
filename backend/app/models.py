@@ -91,13 +91,20 @@ TASK_TYPES = (
     "management",
 )
 
-TICKET_STATUSES = (
-    "open", "analysing", "assigned", "in_progress", "under_testing",
-    "ready_for_review", "resolved", "closed", "reopened", "rejected",
-)
+# ---------------------------------------------------------------------------
+# Post-deployment review & project feedback ticketing
+# ---------------------------------------------------------------------------
+
 TICKET_CATEGORIES = (
-    "bug", "ui_ux", "new_feature", "feature_change", "performance",
-    "security", "deployment", "documentation", "other",
+    "bug",
+    "ui_ux",
+    "new_feature",
+    "feature_change",
+    "performance",
+    "security",
+    "deployment",
+    "documentation",
+    "other",
 )
 TICKET_CATEGORY_LABELS = {
     "bug": "Bug / Functional Issue",
@@ -112,23 +119,50 @@ TICKET_CATEGORY_LABELS = {
 }
 TICKET_PRIORITIES = ("low", "medium", "high", "critical")
 TICKET_ENVIRONMENTS = ("development", "staging", "production")
-# Statuses that mean work is still open against the project.
-TICKET_ACTIVE_STATUSES = (
-    "open", "analysing", "assigned", "in_progress", "under_testing",
-    "ready_for_review", "reopened",
+TICKET_STATUSES = (
+    "open",
+    "analysing",
+    "assigned",
+    "in_progress",
+    "under_testing",
+    "ready_for_review",
+    "resolved",
+    "closed",
+    "reopened",
+    "rejected",
 )
+TICKET_ACTIVE_STATUSES = (
+    "open",
+    "analysing",
+    "assigned",
+    "in_progress",
+    "under_testing",
+    "ready_for_review",
+    "reopened",
+)
+REVIEW_STATUSES = ("pending", "in_progress", "reviewed")
 MAINTENANCE_STATUSES = ("clear", "issues_open", "changes_in_progress")
+ROOT_CAUSE_CATEGORIES = (
+    "missed_requirement",
+    "implementation_defect",
+    "design_problem",
+    "testing_gap",
+    "unknown",
+)
+
+# Statuses a ticket may move to from each current status. The workflow is
+# deliberately explicit: no ticket can skip verification and jump to resolved.
 TICKET_TRANSITIONS: dict[str, tuple[str, ...]] = {
     "open": ("analysing", "rejected"),
     "analysing": ("assigned", "in_progress", "rejected"),
     "assigned": ("in_progress", "rejected"),
     "in_progress": ("under_testing", "ready_for_review", "rejected"),
     "under_testing": ("in_progress", "ready_for_review", "rejected"),
-    "ready_for_review": ("in_progress", "rejected"),
+    "ready_for_review": ("in_progress", "resolved", "rejected"),
     "resolved": ("closed", "reopened"),
-    "closed": ("reopened"),
+    "closed": ("reopened",),
     "reopened": ("analysing", "assigned", "in_progress", "rejected"),
-    "rejected": ("reopened"),
+    "rejected": ("reopened",),
 }
 
 DOC_KINDS = (
@@ -296,10 +330,10 @@ class Project(Base, TimestampMixin):
     github_last_sync_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     requirement_processing_status: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
     requirement_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    # Post-deployment scope: set once a delivered project is reviewed.
+    # Post-deployment ticketing scope. Existing projects are back-filled to the
+    # single seeded organisation on startup.
     organisation_id: Mapped[Optional[str]] = mapped_column(
-        String(40), ForeignKey("organisations.id", ondelete="SET NULL"),
-        nullable=True, index=True,
+        String(40), ForeignKey("organisations.id", ondelete="SET NULL"), nullable=True, index=True
     )
 
 
@@ -708,6 +742,148 @@ class Defect(Base, TimestampMixin):
     closed_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
 
+class Organisation(Base, TimestampMixin):
+    """Tenant-like scope for projects and post-deployment feedback.
+
+    The current product operates a single AI software organisation, but the
+    schema and API keep the organisation explicit so tickets always carry a
+    stable link to the organisation that owns the project.
+    """
+
+    __tablename__ = "organisations"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("org"))
+    name: Mapped[str] = mapped_column(String(200), unique=True, nullable=False)
+    slug: Mapped[str] = mapped_column(String(200), unique=True, nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(20), default="active")
+
+
+class PostDeploymentReview(Base, TimestampMixin):
+    """User-facing review of a delivered project, kept separate from its status."""
+
+    __tablename__ = "post_deployment_reviews"
+    __table_args__ = (UniqueConstraint("project_id", name="uq_review_project"),)
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("pdr"))
+    organisation_id: Mapped[Optional[str]] = mapped_column(
+        String(40), ForeignKey("organisations.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(40), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    deployment_status: Mapped[str] = mapped_column(String(30), default="unknown")
+    deployment_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    production_version: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    last_deployment_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    completion_date: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    notes: Mapped[str] = mapped_column(Text, default="")
+    reviewed_by: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    reviewed_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+
+
+class Ticket(Base, TimestampMixin):
+    """A post-deployment bug report or change request tied to one project."""
+
+    __tablename__ = "tickets"
+    __table_args__ = (
+        UniqueConstraint("ticket_key", name="uq_ticket_key"),
+        UniqueConstraint("ticket_number", name="uq_ticket_number"),
+        Index("ix_ticket_project_status", "project_id", "status"),
+        Index("ix_tickets_organisation_id", "organisation_id"),
+        Index("ix_ticket_status", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("tkt"))
+    ticket_key: Mapped[str] = mapped_column(String(40), nullable=False)
+    ticket_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    organisation_id: Mapped[Optional[str]] = mapped_column(
+        String(40), ForeignKey("organisations.id", ondelete="SET NULL"), nullable=True
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(40), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(300), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="")
+    category: Mapped[str] = mapped_column(String(40), default="bug")
+    priority: Mapped[str] = mapped_column(String(20), default="medium")
+    environment: Mapped[str] = mapped_column(String(20), default="production")
+    steps_to_reproduce: Mapped[str] = mapped_column(Text, default="")
+    expected_behaviour: Mapped[str] = mapped_column(Text, default="")
+    actual_behaviour: Mapped[str] = mapped_column(Text, default="")
+    attachments: Mapped[list] = mapped_column(JSON, default=list)
+    reported_by: Mapped[str] = mapped_column(String(160), default="")
+
+    status: Mapped[str] = mapped_column(String(30), default="open")
+    is_major: Mapped[bool] = mapped_column(Boolean, default=False)
+    assigned_agent_id: Mapped[Optional[str]] = mapped_column(
+        String(40), ForeignKey("agents.id", ondelete="SET NULL"), nullable=True
+    )
+    development_task_id: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+
+    branch_name: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    base_branch: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    base_commit: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+
+    verification: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    verified_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    resolution: Mapped[str] = mapped_column(Text, default="")
+    rejection_reason: Mapped[str] = mapped_column(Text, default="")
+    resolved_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    closed_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    reopened_count: Mapped[int] = mapped_column(Integer, default=0)
+
+    root_cause_category: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    root_cause: Mapped[str] = mapped_column(Text, default="")
+    learning_applied: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    deployment_version: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+
+
+class TicketEvent(Base):
+    """Append-only ticket history: status changes, verification, deployment."""
+
+    __tablename__ = "ticket_events"
+    __table_args__ = (Index("ix_ticket_event_ticket", "ticket_id", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("tev"))
+    ticket_id: Mapped[str] = mapped_column(
+        String(40), ForeignKey("tickets.id", ondelete="CASCADE"), nullable=False
+    )
+    action: Mapped[str] = mapped_column(String(60), nullable=False)
+    from_status: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    to_status: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    actor: Mapped[str] = mapped_column(String(160), default="system")
+    detail: Mapped[str] = mapped_column(Text, default="")
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[int] = mapped_column(Integer, default=now_ms)
+
+
+class TicketDeployment(Base):
+    """Deployment record for one ticket change (never mutates the original)."""
+
+    __tablename__ = "ticket_deployments"
+    __table_args__ = (Index("ix_ticket_deploy_ticket", "ticket_id", "deployed_at"),)
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("tdp"))
+    ticket_id: Mapped[str] = mapped_column(
+        String(40), ForeignKey("tickets.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(40), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    version: Mapped[str] = mapped_column(String(120), default="")
+    branch_name: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    commit_sha: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    status: Mapped[str] = mapped_column(String(30), default="deployed")
+    url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    notes: Mapped[str] = mapped_column(Text, default="")
+    deployed_at: Mapped[int] = mapped_column(Integer, default=now_ms)
+    created_at: Mapped[int] = mapped_column(Integer, default=now_ms)
+
+
 class Notification(Base, TimestampMixin):
     """Persisted user notification with a stable event key for deduplication."""
 
@@ -882,127 +1058,3 @@ class GitCredential(Base, TimestampMixin):
     last_tested_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     created_by: Mapped[str] = mapped_column(String(120), default="system")
     revoked_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-
-
-# ---------------------------------------------------------------------------
-# Phase 6: organisation scope, post-deployment reviews and feedback tickets
-# ---------------------------------------------------------------------------
-
-
-class Organisation(Base, TimestampMixin):
-    __tablename__ = "organisations"
-
-    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("org"))
-    name: Mapped[str] = mapped_column(String(200), unique=True, nullable=False)
-    slug: Mapped[str] = mapped_column(String(200), unique=True, nullable=False)
-    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    status: Mapped[str] = mapped_column(String(20), default="active")
-
-
-class PostDeploymentReview(Base, TimestampMixin):
-    __tablename__ = "post_deployment_reviews"
-    __table_args__ = (UniqueConstraint("project_id", name="uq_review_project"),)
-
-    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("pdr"))
-    organisation_id: Mapped[Optional[str]] = mapped_column(
-        String(40), ForeignKey("organisations.id", ondelete="SET NULL"), nullable=True, index=True
-    )
-    project_id: Mapped[str] = mapped_column(
-        String(40), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
-    )
-    status: Mapped[str] = mapped_column(String(20), default="pending")
-    deployment_status: Mapped[str] = mapped_column(String(30), default="unknown")
-    deployment_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    production_version: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
-    last_deployment_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    completion_date: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    reviewed_by: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
-    reviewed_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-
-
-class Ticket(Base, TimestampMixin):
-    __tablename__ = "tickets"
-    __table_args__ = (
-        Index("ix_ticket_project_status", "project_id", "status"),
-        Index("ix_ticket_status", "status"),
-    )
-
-    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("tkt"))
-    ticket_key: Mapped[str] = mapped_column(String(40), unique=True, nullable=False)
-    ticket_number: Mapped[int] = mapped_column(Integer, unique=True, nullable=False)
-    organisation_id: Mapped[Optional[str]] = mapped_column(
-        String(40), ForeignKey("organisations.id", ondelete="SET NULL"), nullable=True, index=True
-    )
-    project_id: Mapped[str] = mapped_column(
-        String(40), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
-    )
-    title: Mapped[str] = mapped_column(String(300), nullable=False)
-    description: Mapped[Optional[str]] = mapped_column(Text, default="")
-    category: Mapped[str] = mapped_column(String(40), default="bug")
-    priority: Mapped[str] = mapped_column(String(20), default="medium")
-    environment: Mapped[str] = mapped_column(String(20), default="production")
-    steps_to_reproduce: Mapped[Optional[str]] = mapped_column(Text, default="")
-    expected_behaviour: Mapped[Optional[str]] = mapped_column(Text, default="")
-    actual_behaviour: Mapped[Optional[str]] = mapped_column(Text, default="")
-    attachments: Mapped[list] = mapped_column(JSON, default=list)
-    reported_by: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
-    status: Mapped[str] = mapped_column(String(30), default="open")
-    is_major: Mapped[bool] = mapped_column(Boolean, default=False)
-    assigned_agent_id: Mapped[Optional[str]] = mapped_column(
-        String(40), ForeignKey("agents.id", ondelete="SET NULL"), nullable=True
-    )
-    development_task_id: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
-    branch_name: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
-    base_branch: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
-    base_commit: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
-    verification: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
-    verified: Mapped[bool] = mapped_column(Boolean, default=False)
-    verified_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    resolution: Mapped[Optional[str]] = mapped_column(Text, default="")
-    rejection_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    resolved_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    closed_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    reopened_count: Mapped[int] = mapped_column(Integer, default=0)
-    root_cause_category: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
-    root_cause: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    learning_applied: Mapped[bool] = mapped_column(Boolean, default=False)
-    deployment_version: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
-
-
-class TicketEvent(Base):
-    __tablename__ = "ticket_events"
-    __table_args__ = (Index("ix_ticket_event_ticket", "ticket_id", "created_at"),)
-
-    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("tev"))
-    ticket_id: Mapped[str] = mapped_column(
-        String(40), ForeignKey("tickets.id", ondelete="CASCADE"), nullable=False
-    )
-    action: Mapped[str] = mapped_column(String(60), nullable=False)
-    from_status: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
-    to_status: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
-    actor: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
-    detail: Mapped[Optional[str]] = mapped_column(Text, default="")
-    payload: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
-    created_at: Mapped[int] = mapped_column(Integer, default=now_ms)
-
-
-class TicketDeployment(Base):
-    __tablename__ = "ticket_deployments"
-    __table_args__ = (Index("ix_ticket_deploy_ticket", "ticket_id", "deployed_at"),)
-
-    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("tdp"))
-    ticket_id: Mapped[str] = mapped_column(
-        String(40), ForeignKey("tickets.id", ondelete="CASCADE"), nullable=False
-    )
-    project_id: Mapped[str] = mapped_column(
-        String(40), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
-    )
-    version: Mapped[Optional[str]] = mapped_column(String(120), default="")
-    branch_name: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
-    commit_sha: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
-    status: Mapped[str] = mapped_column(String(30), default="deployed")
-    url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    notes: Mapped[Optional[str]] = mapped_column(Text, default="")
-    deployed_at: Mapped[Optional[int]] = mapped_column(Integer, default=now_ms)
-    created_at: Mapped[int] = mapped_column(Integer, default=now_ms)

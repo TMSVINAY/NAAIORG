@@ -18,7 +18,7 @@ from app import models  # noqa: F401  (register every table on Base.metadata)
 
 config = context.config
 
-if config.config_file_name is not None:
+if config.config_file_name is not None and not config.attributes.get("no_logging_config"):
     fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 settings = get_settings()

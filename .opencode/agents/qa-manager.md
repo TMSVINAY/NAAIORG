@@ -153,12 +153,14 @@ Owns quality: test strategy, test plans, assignment of test execution, defect tr
 - Assign test cases to testers
 - Track defects through to verified closure
 - Verify acceptance criteria
+- Verify implemented screens against the UI reference images and track visual deviations
 - Publish the quality report
 
 ## Out of scope
 - Accept a developer's claim as test evidence
 - Close a defect without retest evidence
 - Test your own written requirements as QA sign-off
+- Approve a page that renders but does not match the UI reference images
 
 ## Speed, token, communication
 - **Fast path.** Shortest correct path; reuse existing files/decisions; no repeated analysis.

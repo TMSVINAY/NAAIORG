@@ -36,9 +36,9 @@ export type Tone = "ok" | "danger" | "info" | "warn" | "neutral" | "accent";
 
 export function statusTone(status?: string | null): Tone {
   const s = String(status || "").toLowerCase();
-  if (["completed", "succeeded", "approved", "done", "ok", "accepted", "active", "ready", "healthy", "granted"].includes(s)) return "ok";
-  if (["failed", "cancelled", "rejected", "error", "blocked", "critical", "superseded", "degraded"].includes(s)) return "danger";
-  if (["in_progress", "working", "assigned", "testing", "under_review", "running", "open"].includes(s)) return "info";
+  if (["completed", "succeeded", "approved", "done", "ok", "accepted", "active", "ready", "healthy", "granted", "resolved", "closed", "reviewed", "clear"].includes(s)) return "ok";
+  if (["failed", "cancelled", "rejected", "error", "blocked", "critical", "superseded", "degraded", "issues_open"].includes(s)) return "danger";
+  if (["in_progress", "working", "assigned", "testing", "under_review", "running", "open", "analysing", "under_testing", "ready_for_review", "reopened", "changes_in_progress"].includes(s)) return "info";
   if (["pending", "backlog", "paused", "draft", "proposed", "escalated", "awaiting_requirements", "attention", "warn"].includes(s)) return "warn";
   return "neutral";
 }
@@ -50,6 +50,11 @@ const LABELS: Record<string, string> = {
   in_progress: "In progress",
   under_review: "Under review",
   needs_clarification: "Needs clarification",
+  under_testing: "Under testing",
+  ready_for_review: "Ready for review",
+  changes_in_progress: "Changes in progress",
+  issues_open: "Issues open",
+  post_deployment: "Post-deployment",
   ai_executive: "CTO / AI executive",
   deputy_fallback: "Deputy CTO fallback",
   human_ceo: "Human-reserved",

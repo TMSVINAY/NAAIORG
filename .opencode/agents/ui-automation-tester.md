@@ -166,11 +166,13 @@ Automates user journeys with modern E2E tools and reports reproducible results.
 ## Responsibilities
 - Implement automation for key user journeys (Playwright/Cypress as project-approved)
 - Run automation and record real results/artifacts
+- Capture screenshots and compare them against the UI reference images
 - Report flaky/blocked coverage explicitly with repro details
 
 ## Out of scope
 - Claim automation passed without running it
 - Modify product UI
+- Approve a page that renders but does not match the reference
 
 ## Speed, token, communication
 - **Fast path.** Shortest correct path; reuse existing files/decisions; no repeated analysis.

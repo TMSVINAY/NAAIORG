@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from ..agents.generate import REPORT_TEMPLATE
 from ..decisions.service import list_decisions
+from ..intake.ui_references import list_reference_images
 from ..models import Agent, Project, Requirement, Task, TaskDependency
 from ..org.catalog import AGENT_BY_KEY
 from .stages import answered_questions
@@ -16,25 +17,6 @@ WORKSPACE_DIRS = (
     "requirements product-management architecture design frontend backend database testing "
     "security devops documentation reports logs releases shared"
 )
-
-
-def _ui_reference_block(ws: Path) -> str:
-    """Reference images that must be analysed before any UI work."""
-    from ..intake.ui_references import INVENTORY_PATH, MAPPING_PATH, load_manifest
-
-    rows = load_manifest(ws).get("references") or []
-    if not rows:
-        return ""
-    lines = [
-        f"- {row.get('id')} {row.get('path')} (source: {row.get('source')})"
-        for row in rows[:40]
-    ]
-    return (
-        "UI REFERENCE IMAGES (mandatory — these are requirements, not decorations):\n"
-        + "\n".join(lines)
-        + f"\n- Analyse every image before building UI. Keep the originals unchanged.\n"
-        + f"- Fill in the Image-to-Page Mapping in {MAPPING_PATH} (inventory: {INVENTORY_PATH}).\n\n"
-    )
 
 
 def build_task_packet(db: Session, task: Task, project: Project, agent: Agent) -> str:
@@ -60,6 +42,30 @@ def build_task_packet(db: Session, task: Task, project: Project, agent: Agent) -
                 if f.is_file() and not f.name.startswith("."):
                     refs.append(f"{sub}/{f.name}")
     refs_txt = "\n".join(f"- {r}" for r in refs[:25]) or "- none yet"
+
+    # Screenshots, mockups, wireframes and design references are mandatory
+    # inputs. Surface them in every packet so no agent can silently ignore them.
+    ui_refs = [r.relative_to(ws).as_posix() for r in list_reference_images(ws)]
+    ui_refs_txt = "\n".join(f"- {r}" for r in ui_refs[:40])
+    ui_section = ""
+    if ui_refs:
+        ui_section = f"""
+UI REFERENCE IMAGES (MANDATORY - analyse before any UI work):
+{ui_refs_txt}
+- These images are requirements, not decorations. Never ignore them or replace
+  them with a generic dashboard/template.
+- UI/UX Architect: produce the UI Reference Inventory, Image-to-Page Mapping,
+  Page Structure, Component Inventory, Design System, Interaction and
+  Responsive Behaviour specifications under design/ before frontend work.
+- Frontend Developer: reproduce the referenced layout, colours, typography,
+  spacing and components; validate the implementation against the originals.
+- QA: compare implemented screens with the references, check missing
+  components/interactions and responsive behaviour, and report deviations with
+  screenshots.
+- If an image conflicts with a written requirement, record the conflict and
+  resolve it using the documented requirement or an explicit assumption.
+- Preserve the original images unchanged.
+"""
 
     answers = answered_questions(db, project.id)
     answers_txt = "\n".join(f"- Q: {a['question']}\n  A(CEO/CTO, binding): {a['answer']}" for a in answers) or "- none"
@@ -98,8 +104,8 @@ DEPS:
 
 REFS (read only relevant):
 {refs_txt}
-
-{_ui_reference_block(ws)}REQUIREMENTS (tracked; report REQ keys covered in REQUIREMENTS COVERED):
+{ui_section}
+REQUIREMENTS (tracked; report REQ keys covered in REQUIREMENTS COVERED):
 {reqs_txt}
 
 CEO/CTO ANSWERS (binding):
