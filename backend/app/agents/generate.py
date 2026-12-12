@@ -147,10 +147,10 @@ Report to: **{reports}**. Collaborate via structured handoffs only: {others}.
 
 ## Workspace & permissions
 - Workspace root = session start dir. Read `AGENTS.md`/`shared/status.md` only if needed.
-- Read/create/edit: any file inside the project workspace (your session root). Never blocked by folder boundaries.
-- Your ownership folders (produce your deliverables here; leave other owners' files alone unless the work requires it): {write_scope}.
-- Append `shared/status.md` only when useful. {shell}
-- Never: other departments' folders, other projects/outside workspace, `.env`/secrets, network/webfetch/websearch, subagents, `git push`, destructive deletes.
+- Read any file inside the project workspace.
+- Write only inside your write scope: {write_scope}. A write outside it is refused at runtime; report `BLOCKED` instead of retrying.
+- Shared context: you may append `shared/status.md` and `shared/decisions.md`. {shell}
+- Never: `.env`/secrets, `.opencode/**`, `AGENTS.md`, `opencode.jsonc`, paths outside the workspace, network/webfetch/websearch, subagents, `git push`, destructive deletes.
 
 ## Execution flow
 1. Read task packet + only relevant refs.
@@ -264,8 +264,12 @@ def opencode_project_config() -> str:
             "watcher": {"ignore": ["**/node_modules/**", "**/.venv/**", "**/dist/**", "**/__pycache__/**"]},
             "permissions": [
                 # Organization-wide defaults for every agent session.
+                {"action": "edit", "resource": "**", "effect": "ask"},
                 {"action": "external_directory", "resource": "*", "effect": "deny"},
                 {"action": "shell", "resource": "git push *", "effect": "deny"},
+                {"action": "edit", "resource": ".opencode/**", "effect": "deny"},
+                {"action": "edit", "resource": "opencode.jsonc", "effect": "deny"},
+                {"action": "edit", "resource": "AGENTS.md", "effect": "deny"},
                 {"action": "skill", "resource": "*", "effect": "allow"},
                 {"action": "browser", "resource": "*", "effect": "allow"},
             ],

@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from ..agents.generate import REPORT_TEMPLATE
 from ..decisions.service import list_decisions
 from ..intake.ui_references import list_reference_images
-from ..models import Agent, Project, Requirement, Task, TaskDependency
+from ..models import Agent, GitHubActivity, Project, Requirement, Task, TaskDependency
 from ..org.catalog import AGENT_BY_KEY
 from .stages import answered_questions
 
@@ -72,6 +72,48 @@ UI REFERENCE IMAGES (MANDATORY - analyse before any UI work):
 
     # Requirement registry: agents see the project's tracked requirements and
     # must report which REQ keys their deliverable covers.
+    # Commit-pinned snapshot: the SHA and document paths recorded when the
+    # user manually started this phase. Agents must work from this snapshot;
+    # uncommitted working-tree changes are never requirements.
+    pinned_row = (db.query(GitHubActivity)
+                  .filter_by(project_id=project.id, event_type="phase.started", event_status="ok")
+                  .order_by(GitHubActivity.created_at.desc()).first())
+    completed_row = (db.query(GitHubActivity)
+                     .filter_by(project_id=project.id, event_type="phase.completed", event_status="ok")
+                     .order_by(GitHubActivity.created_at.desc()).first())
+    pin_active = pinned_row is not None and (
+        completed_row is None or pinned_row.created_at > completed_row.created_at)
+    pinned_sha = pinned_row.commit_sha if pin_active else None
+    pinned_paths = ((pinned_row.details or {}).get("document_paths") or []) if pin_active else []
+    head_sha = None
+    repo_dir = ws / "repo"
+    if (repo_dir / ".git").exists():
+        try:
+            import subprocess
+            _r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo_dir),
+                                capture_output=True, text=True, timeout=10)
+            if _r.returncode == 0:
+                head_sha = (_r.stdout or "").strip() or None
+        except Exception:
+            head_sha = None
+    pin_lines = []
+    if pinned_sha:
+        pin_lines.append(f"- PINNED COMMIT: {pinned_sha} (recorded at manual phase start)")
+        if head_sha and head_sha != pinned_sha:
+            pin_lines.append(f"- WARNING: repository HEAD is {head_sha[:12]}... and does NOT match the "
+                             "pinned commit. This task must use the pinned snapshot in repo/ as checked "
+                             "out at phase start; if a required pinned file is missing or differs, report "
+                             "BLOCKED with reason 'pinned snapshot mismatch' instead of using newer or "
+                             "uncommitted content.")
+        else:
+            pin_lines.append("- Repository HEAD matches the pinned commit.")
+        pin_lines.append("- Never treat uncommitted local changes as requirements. If a pinned file is "
+                         "missing or changed, report BLOCKED (missing/changed pinned resource).")
+        if pinned_paths:
+            pin_lines.append("- PINNED DOCUMENT PATHS (the only committed requirement snapshot for this phase):")
+            pin_lines += [f"  - repo/{p}" for p in pinned_paths[:40]]
+    pin_txt = "\n".join(pin_lines)
+
     reqs = db.query(Requirement).filter_by(project_id=project.id).order_by(Requirement.req_key).limit(20).all()
     reqs_txt = "\n".join(
         f"- {r.req_key} [{r.priority}/{r.category}] {r.title}"
@@ -105,6 +147,9 @@ DEPS:
 REFS (read only relevant):
 {refs_txt}
 {ui_section}
+COMMIT-PINNED SNAPSHOT:
+{pin_txt or "- (no manually started phase pin recorded for this project)"}
+
 REQUIREMENTS (tracked; report REQ keys covered in REQUIREMENTS COVERED):
 {reqs_txt}
 

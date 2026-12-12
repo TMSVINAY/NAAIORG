@@ -223,7 +223,7 @@ def _agent_out(db: Session, agent: Agent, dept_by_id: dict, agents_by_id: dict) 
 
 @router.get("/dashboard", response_model=DashboardStats)
 def dashboard(db: Session = Depends(get_db)) -> DashboardStats:
-    agent_rows = db.execute(select(Agent)).scalars().all()
+    agent_rows = _active_agent_rows(db)
     active = sum(1 for a in agent_rows if a.status == "working")
     idle = sum(1 for a in agent_rows if a.status == "idle")
     blocked = sum(1 for a in agent_rows if a.status == "blocked")
@@ -273,6 +273,18 @@ def _pending_decisions(db: Session) -> int:
     ).scalar() or 0
 
 
+def _active_agent_rows(db: Session) -> list[Agent]:
+    """Agents that can receive work. Retired rows stay for history only."""
+    return list(db.execute(
+        select(Agent).where(Agent.status != "retired").order_by(Agent.level, Agent.name)
+    ).scalars().all())
+
+
+def _catalog_departments(db: Session) -> list[Department]:
+    keys = {d.key for d in DEPARTMENTS}
+    return [d for d in db.execute(select(Department)).scalars().all() if d.key in keys]
+
+
 def _agents_by_status(agents) -> dict[str, int]:
     out: dict[str, int] = {}
     for a in agents:
@@ -301,8 +313,8 @@ def _recent_activity(db: Session, limit: int = 20) -> list[dict]:
 @router.get("/hierarchy")
 def hierarchy(db: Session = Depends(get_db)) -> dict:
     """Full organization hierarchy for the org chart."""
-    agents = db.execute(select(Agent)).scalars().all()
-    departments = db.execute(select(Department)).scalars().all()
+    agents = _active_agent_rows(db)
+    departments = _catalog_departments(db)
     agents_by_id = {a.id: a for a in agents}
     dept_by_id = {d.id: d for d in departments}
 
@@ -344,8 +356,8 @@ def hierarchy(db: Session = Depends(get_db)) -> dict:
 def list_executives(request: Request, db: Session = Depends(get_db)) -> list[ExecutiveOut]:
     """Executive council, including the AI CEO label on the existing chief agent."""
     require_ceo_or_auditor(request)
-    agents = db.execute(select(Agent).order_by(Agent.level, Agent.name)).scalars().all()
-    departments = db.execute(select(Department)).scalars().all()
+    agents = _active_agent_rows(db)
+    departments = _catalog_departments(db)
     dept_by_id = {d.id: d for d in departments}
     out: list[ExecutiveOut] = []
     for agent in agents:
@@ -375,8 +387,8 @@ def list_executives(request: Request, db: Session = Depends(get_db)) -> list[Exe
 
 @router.get("/departments", response_model=list[DepartmentOut])
 def list_departments(db: Session = Depends(get_db)) -> list[DepartmentOut]:
-    departments = db.execute(select(Department)).scalars().all()
-    agents = db.execute(select(Agent)).scalars().all()
+    departments = _catalog_departments(db)
+    agents = _active_agent_rows(db)
     agents_by_id = {a.id: a for a in agents}
     out: list[DepartmentOut] = []
     for dept in departments:
@@ -415,8 +427,14 @@ def list_departments(db: Session = Depends(get_db)) -> list[DepartmentOut]:
 
 
 @router.get("/agents", response_model=list[AgentOut])
-def list_agents(department: Optional[str] = None, db: Session = Depends(get_db)) -> list[AgentOut]:
-    agents = db.execute(select(Agent).order_by(Agent.level, Agent.name)).scalars().all()
+def list_agents(department: Optional[str] = None, include_retired: bool = False,
+                db: Session = Depends(get_db)) -> list[AgentOut]:
+    agents = _active_agent_rows(db)
+    if include_retired:
+        retired = db.execute(
+            select(Agent).where(Agent.status == "retired").order_by(Agent.name)
+        ).scalars().all()
+        agents = list(agents) + list(retired)
     departments = db.execute(select(Department)).scalars().all()
     dept_by_id = {d.id: d for d in departments}
     agents_by_id = {a.id: a for a in agents}
@@ -481,6 +499,8 @@ def update_agent(agent_id: str, patch: AgentPatch, request: Request,
     ).scalar_one_or_none()
     if agent is None:
         raise HTTPException(status_code=404, detail="Agent not found")
+    if agent.status == "retired":
+        raise HTTPException(status_code=409, detail="Agent is retired and cannot receive work")
 
     before = {
         "model_id": agent.model_id,

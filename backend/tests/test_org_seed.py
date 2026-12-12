@@ -15,8 +15,8 @@ from app.org.catalog import (
 )
 from app.org.seed import seed_organization
 
-EXPECTED_AGENT_COUNT = 49
-EXPECTED_DEPARTMENT_COUNT = 19
+EXPECTED_AGENT_COUNT = 15
+EXPECTED_DEPARTMENT_COUNT = 8
 
 
 def test_department_count_matches_architecture(db):
@@ -63,8 +63,8 @@ def test_reporting_chain_is_complete(db):
         if any(m.reporting_manager_agent_id == a.id for m in agents)
     }
     expected_managers = {
-        "cto", "chief-ai-officer", "product-manager", "solution-architect", "engineering-manager",
-        "qa-manager", "security-manager", "devops-manager", "documentation-manager",
+        "cto", "chief-ai-officer", "solution-architect", "engineering-manager",
+        "release-manager",
     }
     assert expected_managers <= managers
 
@@ -82,6 +82,8 @@ def test_department_manager_references(db):
 def test_all_agents_have_required_fields(db):
     seed_organization(db)
     for agent in db.execute(select(Agent)).scalars().all():
+        if agent.status == "retired":
+            continue
         assert agent.agent_key and agent.name and agent.designation
         assert agent.role_description, f"{agent.agent_key} missing role description"
         assert agent.responsibilities, f"{agent.agent_key} missing responsibilities"
@@ -95,6 +97,8 @@ def test_models_are_the_zero_cost_models(db):
     seed_organization(db)
     allowed = set(MODEL_TIERS.values())
     for agent in db.execute(select(Agent)).scalars().all():
+        if agent.status == "retired":
+            continue
         assert agent.model_id in allowed, f"{agent.agent_key} uses non-tiered model {agent.model_id}"
         assert agent.model_id in MODEL_TIERS.values()
         # verified zero-cost set from the environment assessment
@@ -105,6 +109,8 @@ def test_models_are_the_zero_cost_models(db):
 def test_permission_rules_deny_by_default(db):
     seed_organization(db)
     for agent in db.execute(select(Agent)).scalars().all():
+        if agent.status == "retired":
+            continue
         rules = agent.permission_rules
         assert rules, f"{agent.agent_key} has no permission rules"
         assert rules[0] == {"action": "*", "resource": "*", "effect": "deny"}
@@ -119,19 +125,22 @@ def test_permission_rules_deny_by_default(db):
         assert {"action": "browser", "resource": "*", "effect": "allow"} in rules
 
 
-def test_every_agent_can_read_and_edit_inside_the_project_workspace():
-    # Organisation policy: every agent may read, create and edit any file inside
-    # the project workspace (session root). write_scope is ownership guidance,
-    # not a sandbox.
+def test_agents_can_read_but_writes_need_a_decision():
+    # Every agent may read inside the workspace. Writes are ask-by-default and
+    # only the agent's own scope is a standing allow. No blanket edit allow.
     for agent in AGENTS:
         rules = permission_rules(agent)
         allows = {(r["action"], r["resource"]) for r in rules if r["effect"] == "allow"}
         assert ("read", "*") in allows, f"{agent.key} cannot read files"
-        assert ("edit", "*") in allows or ("edit", "**") in allows, f"{agent.key} cannot edit files"
-        # secrets and paths outside the workspace stay protected (last match wins)
+        assert ("edit", "*") not in allows, f"{agent.key} has a blanket edit allow"
+        assert ("edit", "**") not in allows, f"{agent.key} has a blanket edit allow"
+        assert {"action": "edit", "resource": "*", "effect": "ask"} in rules
+        for pattern in agent.write_scope:
+            assert {"action": "edit", "resource": pattern, "effect": "allow"} in rules
         denies = {(r["action"], r["resource"]) for r in rules if r["effect"] == "deny"}
         assert ("edit", "*.env") in denies, f"{agent.key} must deny .env edits"
         assert ("external_directory", "*") in denies, f"{agent.key} must deny external dirs"
+        assert ("edit", ".opencode/**") in denies, f"{agent.key} must deny config edits"
         for pattern in agent.write_scope:
             assert not pattern.startswith("/") and ":" not in pattern
 
@@ -154,6 +163,22 @@ def test_default_settings_seeded(db):
     assert set(tiers.value) == {"manager", "architect", "worker"}
     execution = db.get(Setting, "execution")
     assert execution.value["max_concurrent_executions"] >= 1
+
+
+def test_retired_agents_are_kept_and_not_dispatchable(db):
+    from app.models import new_id
+    from app.org.catalog import ALIASES
+
+    # Simulate an installation that still has the pre-compaction agents.
+    for key in ALIASES:
+        db.add(Agent(id=new_id("agt"), agent_key=key, name=key, status="idle"))
+    db.commit()
+    seed_organization(db)
+    rows = db.execute(select(Agent)).scalars().all()
+    retired = {r.agent_key for r in rows if r.status == "retired"}
+    assert retired == set(ALIASES)
+    active = {r.agent_key for r in rows if r.status != "retired"}
+    assert active == {a.key for a in AGENTS}
 
 
 def test_catalog_and_db_agree_on_responsibilities(db):

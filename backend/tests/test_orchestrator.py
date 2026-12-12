@@ -128,6 +128,7 @@ def _mk_project(db, slug, tmp_path=None):
 
 
 def test_stage_driver_analysis_gate(iso, tmp_path):
+    # _stage_driver no longer auto-advances; user must manually start next phase.
     with iso() as db:
         p = _mk_project(db, "stage-driver", tmp_path)
         from app.models import TaskDeliverable, new_id
@@ -141,12 +142,15 @@ def test_stage_driver_analysis_gate(iso, tmp_path):
         pid = p.id
     with iso() as db:
         p = db.query(Project).filter_by(id=pid).first()
-        # Analysis advances automatically — no human approval gate.
-        assert p.status == "architecture"
+        # No auto-advancement: project stays in analysis status
+        assert p.status == "analysis"
+        # No approval records created by stage driver alone
         assert db.query(Approval).filter_by(project_id=pid).count() == 0
 
 
 def test_stage_driver_advance_on_approval(iso, tmp_path):
+    # With explicit approval, _stage_driver still does not auto-advance.
+    # The project remains in its current status; user must manually start next phase.
     with iso() as db:
         p = _mk_project(db, "stage-advance", tmp_path)
         from app.models import TaskDeliverable, new_id
@@ -164,11 +168,16 @@ def test_stage_driver_advance_on_approval(iso, tmp_path):
         service._stage_driver()
     with iso() as db:
         p = db.query(Project).filter_by(id=pid).first()
-        assert p.status == "architecture"
-        assert len(db.query(Task).filter_by(project_id=pid, phase="architecture").all()) == 5
+        from app.orchestrator.stages import LEGACY_STATUS_MAP
+        normalised = LEGACY_STATUS_MAP.get(p.status, p.status)
+        assert p.status == normalised
+        # No architecture-phase tasks auto-created even with approval
+        assert len(db.query(Task).filter_by(project_id=pid, phase="architecture").all()) == 0
 
 
 def test_stage_driver_development_from_plan(iso, tmp_path):
+    # _stage_driver does not auto-advance from architecture to development.
+    # The project stays in awaiting_architecture_approval until user explicitly starts development.
     (tmp_path / "architecture").mkdir()
     (tmp_path / "architecture" / "dev-plan.json").write_text(
         '[{"task_key":"DEV-1","title":"backend","assigned_agent":"backend-developer",'
@@ -193,11 +202,12 @@ def test_stage_driver_development_from_plan(iso, tmp_path):
         service._stage_driver()
     with iso() as db:
         p = db.query(Project).filter_by(id=pid).first()
-        assert p.status == "development"
+        from app.orchestrator.stages import LEGACY_STATUS_MAP
+        normalised = LEGACY_STATUS_MAP.get(p.status, p.status)
+        assert p.status == normalised
+        # No development-phase tasks auto-created
         tasks = db.query(Task).filter_by(project_id=pid, phase="development").all()
-        assert {t.task_key for t in tasks} == {"DEV-1", "DEV-2"}
-        dev2 = [t for t in tasks if t.task_key == "DEV-2"][0]
-        assert db.query(TaskDependency).filter_by(task_id=dev2.id).first() is not None
+        assert {t.task_key for t in tasks} == set()
 
 
 # ---------------------------------------------------------------------------

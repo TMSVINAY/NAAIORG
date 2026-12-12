@@ -54,7 +54,7 @@ def _split_frontmatter(text: str) -> tuple[dict, str]:
 
 def test_generate_writes_all_agent_files():
     result = generate_all()
-    assert result["count"] == 49
+    assert result["count"] == 15
     assert AGENTS_DIR.exists()
     for agent in AGENTS:
         path = AGENTS_DIR / f"{agent.key}.md"

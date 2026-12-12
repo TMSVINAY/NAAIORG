@@ -74,7 +74,7 @@ def _t(key: str, title: str, agent: str, description: str, type: str,
 
 TEMPLATES: dict[str, list[TaskTemplate]] = {
     "analysis": [
-        _t("ANL-1", "Extract requirements into SRS draft", "business-analyst",
+        _t("ANL-1", "Extract requirements into SRS draft", "product-manager",
            "Read every document in requirements/. Extract functional requirements (FR) and "
            "non-functional requirements (NFR), business rules, constraints, dependencies, "
            "ambiguities, contradictions, and missing information. Note complexity and effort "
@@ -104,16 +104,16 @@ TEMPLATES: dict[str, list[TaskTemplate]] = {
            "modules, boundaries, data flow, technology selection (with rationale), scalability, "
            "security posture, and key trade-offs. Write architecture/system-design.md.",
            "architecture", dod="architecture/system-design.md exists and maps to requirements."),
-        _t("ARC-2", "API contract", "api-architect",
+        _t("ARC-2", "API contract", "solution-architect",
            "Read architecture/system-design.md. Define the complete API contract: endpoints, "
            "methods, request/response schemas, error shapes, auth/authorization, versioning. "
            "Write architecture/api-spec.md.",
            "architecture", depends_on=["ARC-1"], dod="architecture/api-spec.md exists."),
-        _t("ARC-3", "Database design", "database-architect",
+        _t("ARC-3", "Database design", "solution-architect",
            "Read architecture/system-design.md. Design the data model: entities, relationships, "
            "constraints, indexes, migration strategy. Write database/schema.md.",
            "architecture", depends_on=["ARC-1"], dod="database/schema.md exists."),
-        _t("ARC-4", "UI/UX design", "ui-ux-architect",
+        _t("ARC-4", "UI/UX design", "ui-ux-designer",
            "Read requirements/srs.md and architecture/system-design.md. Specify navigation, "
            "screens, user journeys, component inventory, states, accessibility notes. "
            "Write design/ui-spec.md.",
@@ -131,18 +131,18 @@ TEMPLATES: dict[str, list[TaskTemplate]] = {
            dod="architecture/dev-plan.json is valid JSON matching the schema; dev-plan.md exists."),
     ],
     "qa": [
-        _t("QAT-1", "Functional validation", "functional-tester",
+        _t("QAT-1", "Functional validation", "qa-engineer",
            "Run the application's real test suite (and add smoke checks if none). Verify each FR "
            "in requirements/srs.md that is implemented. Record REAL results. Write "
            "testing/test-report.md. Write testing/defects.json: a JSON array (possibly empty) of "
            '{"title":..., "severity":..., "owner_agent": <agent key>, "details":..., '
            '"reproduce":...}. Owner = the agent who wrote the offending code.',
            "testing", dod="testing/test-report.md + testing/defects.json; results reproducible."),
-        _t("QAT-2", "Regression & quality check", "regression-tester",
+        _t("QAT-2", "Regression & quality check", "qa-engineer",
            "Read testing/test-report.md. Re-run the full test suite; confirm no regressions; "
            "check core flows end to end. Write testing/regression-report.md with real output.",
            "testing", depends_on=["QAT-1"], dod="testing/regression-report.md; suite result real."),
-        _t("QAT-3", "Deployment acceptance validation", "qa-manager",
+        _t("QAT-3", "Deployment acceptance validation", "qa-engineer",
            "Read docker-compose.yml, Dockerfiles, .env.example and login.txt. Validate the "
            "mandatory deployment acceptance criteria: services build and start, database "
            "connectivity and migrations succeed, persistent volumes survive a restart, health "
@@ -151,13 +151,13 @@ TEMPLATES: dict[str, list[TaskTemplate]] = {
            "testing", depends_on=["QAT-2"], dod="testing/deployment-acceptance.md with real results."),
     ],
     "security": [
-        _t("SEC-1", "Application security audit", "app-security-auditor",
+        _t("SEC-1", "Application security audit", "security-engineer",
            "Audit the implementation for security issues (injection, authn/authz, secrets, "
            "data exposure, unsafe deserialization, path handling, misconfig). Check "
            "requirements' security constraints. Write security/security-report.md with severity "
            "(critical/high/medium/low) per finding.",
            "security", dod="security/security-report.md; findings have severity."),
-        _t("SEC-2", "Code security review", "code-security-reviewer",
+        _t("SEC-2", "Code security review", "security-engineer",
            "Read security/security-report.md; independently review code for insecure patterns. "
            "Write security/code-review.md.",
            "security", depends_on=["SEC-1"], dod="security/code-review.md."),
@@ -167,18 +167,18 @@ TEMPLATES: dict[str, list[TaskTemplate]] = {
            "Write README.md (project overview, install, run, verify, structure) and "
            "documentation/user-manual.md (end-user guide) based on what was actually built.",
            "documentation", dod="README.md + documentation/user-manual.md."),
-        _t("DOC-2", "API documentation", "api-documenter",
+        _t("DOC-2", "API documentation", "technical-writer",
            "Document the implemented API surface (endpoints, schemas, errors, examples) as "
            "documentation/api.md. If no API exists, note that explicitly.",
            "documentation", dod="documentation/api.md."),
     ],
     "deployment_prep": [
-        _t("DEP-1", "Deployment instructions", "deployment-engineer",
+        _t("DEP-1", "Deployment instructions", "devops-engineer",
            "Produce devops/deployment.md: environment requirements, installation, configuration, "
            "start/verify commands, health checks, rollback. Instructions only — do NOT deploy "
            "anything; production deployment is authorised by the CTO after automated gates pass.",
            "devops", dod="devops/deployment.md complete."),
-        _t("DEP-2", "Docker Compose deployment package", "docker-engineer",
+        _t("DEP-2", "Docker Compose deployment package", "devops-engineer",
            "Create the mandatory Docker deployment package in the project workspace: "
            "docker-compose.yml (plus dev/prod overrides where useful), Dockerfile(s) for every "
            "service, .env.example with safe placeholders, root login.txt access guide, "
@@ -188,7 +188,7 @@ TEMPLATES: dict[str, list[TaskTemplate]] = {
            "containers. Never hardcode or commit real credentials; .env must be gitignored.",
            "devops", depends_on=["DEP-1"],
            dod="docker-compose.yml + Dockerfiles + .env.example + login.txt + deployment docs exist."),
-        _t("DEP-3", "Database migration, backup & restore plan", "deployment-engineer",
+        _t("DEP-3", "Database migration, backup & restore plan", "devops-engineer",
            "Document and script database initialization/migrations, backup and restore, and the "
            "rollback procedure for the Compose stack. Never delete named volumes during rebuilds. "
            "Write deployment/documentation/database-operations.md.",
@@ -206,7 +206,7 @@ TEMPLATES: dict[str, list[TaskTemplate]] = {
            "reports/delivery-report.md: what was delivered, deliverables list, test results, "
            "security status, docs, known limitations, deployment readiness.",
            "release", depends_on=["REL-1"], dod="reports/delivery-report.md."),
-        _t("REL-3", "Docker Compose deployment verification", "deployment-engineer",
+        _t("REL-3", "Docker Compose deployment verification", "devops-engineer",
            "From a clean checkout validate the full Docker workflow: environment configuration, "
            "docker compose build, container startup, database migration, login, application "
            "access and health checks. Verify data persists after a container restart and that no "
@@ -219,7 +219,7 @@ TEMPLATES: dict[str, list[TaskTemplate]] = {
 
 # Development-stage fallback when the EM-produced dev-plan.json is unusable.
 FALLBACK_DEV_PLAN: list[dict[str, Any]] = [
-    {"task_key": "DEV-1", "title": "Database schema & persistence", "assigned_agent": "database-developer",
+    {"task_key": "DEV-1", "title": "Database schema & persistence", "assigned_agent": "database-engineer",
      "type": "development", "depends_on": [], "description": "Implement persistence per database/schema.md.",
      "definition_of_done": "Schema + access layer implemented; tests."},
     {"task_key": "DEV-2", "title": "Backend services & APIs", "assigned_agent": "backend-developer",
@@ -228,7 +228,7 @@ FALLBACK_DEV_PLAN: list[dict[str, Any]] = [
     {"task_key": "DEV-3", "title": "Frontend implementation", "assigned_agent": "frontend-developer",
      "type": "development", "depends_on": ["DEV-2"], "description": "Implement UI per design/ui-spec.md.",
      "definition_of_done": "UI wired to APIs; builds clean."},
-    {"task_key": "DEV-4", "title": "Integration", "assigned_agent": "integration-engineer",
+    {"task_key": "DEV-4", "title": "Integration", "assigned_agent": "backend-developer",
      "type": "development", "depends_on": ["DEV-3"], "description": "Wire components end to end; smoke test.",
      "definition_of_done": "Full flow works; integration test."},
 ]
@@ -244,7 +244,12 @@ VALID_TASK_TYPES = ("requirement", "architecture", "development", "testing", "se
 def agent_id_for(db: Session, agent_key: Optional[str]) -> Optional[str]:
     if not agent_key:
         return None
-    row = db.query(Agent).filter_by(agent_key=agent_key).first()
+    from ..org.catalog import resolve_agent_key
+
+    row = (db.query(Agent)
+           .filter_by(agent_key=resolve_agent_key(agent_key))
+           .filter(Agent.status != "retired")
+           .first())
     return row.id if row else None
 
 
@@ -331,11 +336,11 @@ def create_development_tasks(db: Session, project: Project) -> list[Task]:
 def default_agent_for_type(task_type: str) -> str:
     return {
         "frontend": "frontend-developer", "backend": "backend-developer",
-        "development": "backend-developer", "testing": "functional-tester",
-        "database": "database-developer", "documentation": "technical-writer",
-        "security": "app-security-auditor", "devops": "deployment-engineer",
-        "architecture": "solution-architect", "requirement": "business-analyst",
-        "integration": "integration-engineer", "release": "release-manager",
+        "development": "backend-developer", "testing": "qa-engineer",
+        "database": "database-engineer", "documentation": "technical-writer",
+        "security": "security-engineer", "devops": "devops-engineer",
+        "architecture": "solution-architect", "requirement": "product-manager",
+        "integration": "backend-developer", "release": "release-manager",
     }.get(task_type, "backend-developer")
 
 

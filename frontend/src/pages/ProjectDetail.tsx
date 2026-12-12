@@ -6,11 +6,12 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import {
-  escalateStaleQuestions, getActivity, getAgents,   getDeliverables, getDeploymentFile,
+  completePhase, escalateStaleQuestions, getActivity, getAgents,   getDeliverables, getDeploymentFile,
   getRequirements, getRequirementCoverage,
-  getDeploymentLogs, getDiscussion, getDocumentContent, getDocuments, getProject, getProjectDeployment,
+  getDeploymentLogs, getDiscussion, getDocumentContent, getProject, getProjectDeployment,
   getProjectGitHub, getProjectTasks, getTask, resolveDecision, runDeploymentAction,
   getProjectBranches, fetchProjectBranches, switchProjectBranch, createProjectBranch, getProjectGitStatus,
+  startPhase,
 } from "../lib/api";
 import { useLive } from "../lib/queries";
 import { fmtTime, timeAgo } from "../lib/utils";
@@ -50,7 +51,6 @@ export default function ProjectDetail() {
   const nav = useNavigate();
   const project = useLive(["project", id], () => getProject(id), 4000);
   const tasks = useLive(["project-tasks", id], () => getProjectTasks(id).catch(() => []), 5000);
-  const docs = useLive(["project-docs", id], () => getDocuments(id).catch(() => []), 8000);
   const deliverables = useLive(["project-deliverables", id], () => getDeliverables(id).catch(() => ({ deliverables: [], documents: [] })), 8000);
   const requirements = useLive(["project-requirements", id], () => getRequirements(id).catch(() => ({ requirements: [], count: 0 })), 8000);
   const reqCoverage = useLive(["project-req-coverage", id], () => getRequirementCoverage(id).catch(() => ({ total_requirements: 0, covered: 0, coverage_pct: 0, by_status: {} })), 8000);
@@ -65,6 +65,7 @@ export default function ProjectDetail() {
   );
   const [selectedTask, setSelectedTask] = useState<any>(null);
   const [preview, setPreview] = useState<string | null>(null);
+  const [phaseBusy, setPhaseBusy] = useState(false);
 
   useEffect(() => {
     if (location.hash === "#discussion") setTab("discussion");
@@ -86,6 +87,7 @@ export default function ProjectDetail() {
   const workspaceDocs: any[] = deliverables.data?.documents || [];
   const byKind = (kind: string) => files.filter((f) => f.kind === kind);
   const stages: any[] = p.stages || [];
+  const availableActions: string[] = p.available_actions || [];
 
   async function publish(decisionId: string, selected: string) {
     try {
@@ -105,6 +107,27 @@ export default function ProjectDetail() {
       discussion.refetch();
     } catch (e: any) { toast.error(e.message); }
   }
+
+  // Manual phase execution: each phase starts only after explicit user action.
+  async function runPhase(action: "start" | "complete", phaseNumber: number) {
+    setPhaseBusy(true);
+    try {
+      if (action === "start") {
+        const r: any = await startPhase(id, phaseNumber);
+        toast.success(`Phase ${phaseNumber} started at ${String(r.commit_sha || "").slice(0, 7)}`);
+      } else {
+        await completePhase(id, phaseNumber);
+        toast.success(`Phase ${phaseNumber} completed. Start the next phase explicitly when ready.`);
+      }
+      project.refetch(); tasks.refetch(); deliverables.refetch();
+    } catch (e: any) { toast.error(e.message || "Phase action failed"); }
+    finally { setPhaseBusy(false); }
+  }
+
+  const startAction = availableActions.find((a) => a.startsWith("phase_start:"));
+  const completeAction = availableActions.find((a) => a.startsWith("phase_complete:"));
+  const startPhaseNum = startAction ? Number(startAction.split(":")[1]) : null;
+  const completePhaseNum = completeAction ? Number(completeAction.split(":")[1]) : null;
 
   return (
     <div className="space-y-5">
@@ -126,6 +149,16 @@ export default function ProjectDetail() {
           {p.status === "completed" ? (
             <Button size="sm" variant="signal" onClick={() => setTab("post-deployment")}>
               <CheckCircle2 size={13} /> Review project
+            </Button>
+          ) : null}
+          {startPhaseNum != null ? (
+            <Button size="sm" variant="signal" loading={phaseBusy} onClick={() => runPhase("start", startPhaseNum)}>
+              <Play size={13} /> Start phase {startPhaseNum}
+            </Button>
+          ) : null}
+          {completePhaseNum != null ? (
+            <Button size="sm" variant="outline" loading={phaseBusy} onClick={() => runPhase("complete", completePhaseNum)}>
+              <CheckCircle2 size={13} /> Complete phase {completePhaseNum}
             </Button>
           ) : null}
           <ProjectActions project={p} onChanged={() => project.refetch()} />
@@ -179,7 +212,7 @@ export default function ProjectDetail() {
               </div>
               <p className="mt-1 text-[11px] leading-relaxed text-muted">
                 Deployment: {p.post_deployment?.deployment_url || "no URL recorded"} · version {p.post_deployment?.production_version || "unversioned"}.
-                The project record remains Completed while maintenance is tracked independently.
+                The project record remains completed while maintenance is tracked independently.
               </p>
             </div>
             <Button size="sm" variant="outline" onClick={() => setTab("post-deployment")}>Open review &amp; tickets</Button>
@@ -223,9 +256,9 @@ export default function ProjectDetail() {
         <>
         <div className="grid gap-4 lg:grid-cols-2">
           <Card>
-            <CardHeader eyebrow="Intake" title="Requirement documents" />
+            <CardHeader eyebrow="Discovery" title="Requirement documents" />
             <div className="p-4">
-              {(docs.data || []).length ? (docs.data || []).map((doc: any) => (
+              {workspaceDocs.length ? workspaceDocs.map((doc: any) => (
                 <div key={doc.id} className="flex items-start gap-2 border-b border-line py-2 last:border-0">
                   <button onClick={() => setPreview(doc.path)} className="flex min-w-0 flex-1 items-center gap-2 text-left text-[11.5px] hover:text-signal">
                     <FileText size={13} className="shrink-0 text-faint" />
@@ -236,7 +269,7 @@ export default function ProjectDetail() {
                   </span>
                   <StatusBadge status={doc.processing_status || "stored"} />
                 </div>
-              )) : <EmptyState title="No requirement documents" />}
+              )) : <EmptyState title="No requirement documents discovered yet" hint="Documentation is discovered from the connected GitHub repository when a phase is started." />}
               <div className="mt-4 border-t border-line pt-3">
                 <KV rows={[
                   ["Processing status", <StatusBadge status={p.requirement_processing_status || "pending"} />],
@@ -250,14 +283,14 @@ export default function ProjectDetail() {
             <div className="space-y-3 p-4">
               {p.requirement_summary
                 ? <pre className="doc-view max-h-[320px]">{p.requirement_summary}</pre>
-                : <EmptyState title="No extracted summary yet" hint="Appears once the requirement document is processed." />}
+                : <EmptyState title="No extracted summary yet" hint="Appears once the repository documentation is discovered in a started phase." />}
               <DomainFileList items={[...byKind("prd"), ...byKind("requirement"), ...byKind("frd"), ...byKind("user_stories")]} onPreview={setPreview} />
             </div>
           </Card>
         </div>
         <Card>
           <CardHeader eyebrow="Traceability" title="Requirement registry & coverage"
-            subtitle="Requirements extracted at intake and linked to completed task deliverables." />
+            subtitle="Requirements discovered from the repository and linked to completed task deliverables." />
           <div className="p-4">
             {(() => {
               const r: any = requirements.data || {};
@@ -301,7 +334,7 @@ export default function ProjectDetail() {
                         );
                       })}
                     </div>
-                  ) : <EmptyState title="No requirements tracked yet" hint="Requirements appear after a document is submitted." />}
+                  ) : <EmptyState title="No requirements tracked yet" hint="Requirements appear after a phase is started and repository documentation is processed." />}
                 </div>
               );
             })()}
@@ -312,7 +345,7 @@ export default function ProjectDetail() {
 
       {tab === "phases" ? (
         <Card>
-          <CardHeader eyebrow="Plan" title="Phase progress" subtitle="Extracted from the requirement document and tracked as the organisation executes." />
+          <CardHeader eyebrow="Plan" title="Phase progress" subtitle="Major phases run only when you start them explicitly. Completing a phase never starts the next one." />
           <div className="divide-y divide-line">
             {(p.phases || []).length ? (p.phases || []).map((ph: any) => (
               <div key={ph.id || ph.phase_number} className="p-4">
@@ -345,7 +378,7 @@ export default function ProjectDetail() {
                   started {fmtTime(ph.started_at)} · completed {fmtTime(ph.completed_at)}
                 </div>
               </div>
-            )) : <EmptyState title="No phases extracted yet" hint="Phases appear after the requirement document is processed during submission." />}
+            )) : <EmptyState title="No phases started yet" hint="Use Start phase in the header to begin phase 1. Nothing runs automatically." />}
           </div>
         </Card>
       ) : null}
@@ -779,7 +812,7 @@ function DeploymentPanel({ projectId }: { projectId: string }) {
                 </span>
               </div>
             ))}
-            {!(d.services || []).length ? <EmptyState title="No Compose services detected" hint="Add docker-compose.yml to the workspace." /> : null}
+            {!(d.services || []).length ? <EmptyState title="No running containers" hint="Start the services to see live status." /> : null}
           </div>
         </Card>
         <Card>

@@ -1,4 +1,4 @@
-"""Requirement intake tests (architecture-v2 §8)."""
+"""Requirement intake tests (architecture-v2 §8, GitHub-only intake)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import pytest
 
 from app.intake.extract import extract_text
 from app.intake.workspace import slugify, validate_target_directory
+from app.models import Project
 
 
 def test_slugify():
@@ -50,20 +51,21 @@ def test_extraction_html():
 
 def test_extraction_pdf_docx_xlsx(tmp_path):
     # minimal real PDF
-    pdf = (b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
-           b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
-           b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]"
-           b"/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj\n"
-           b"4 0 obj<</Length 44>>stream\nBT /F1 12 Tf 20 100 Td (Hello PDF) Tj ET\nendstream endobj\n"
-           b"5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n"
-           b"trailer<</Root 1 0 R>>\n%%EOF")
+    pdf = (
+        b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
+        b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
+        b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]\n"
+        b"/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj\n"
+        b"4 0 obj<</Length 44>>stream\nBT /F1 12 Tf 20 100 Td (Hello PDF) Tj ET\nendstream endobj\n"
+        b"5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n"
+        b"trailer<</Root 1 0 R>>\n%%EOF"
+    )
     try:
         text, _ = extract_text(Path("a.pdf"), pdf)
-        assert isinstance(text, str)  # may extract "Hello PDF" or be empty; must not raise
+        assert isinstance(text, str)
     except Exception as e:  # noqa: BLE001
         pytest.fail(f"pdf extraction raised: {e}")
 
-    # real DOCX + XLSX via the installed libs
     from docx import Document
     from openpyxl import Workbook
 
@@ -88,40 +90,83 @@ def test_extraction_never_raises():
     assert isinstance(text, str) and isinstance(warns, list)
 
 
-def test_submit_requires_document(client, tmp_root):
-    r = client.post("/api/projects", json={
-        "name": "T Intake", "target_directory": str(tmp_root / "intake-target")})
+def test_submit_requires_github_repo(client, tmp_root):
+    """Submit is onboarding-only and requires a connected GitHub repo.
+
+    The legacy document-upload endpoint has been removed entirely; project
+    creation never starts development.
+    """
+    r = client.post(
+        "/api/projects",
+        json={"name": "T Intake", "target_directory": str(tmp_root / "intake-target")},
+    )
     assert r.status_code == 201, r.text
     pid = r.json()["id"]
     assert (tmp_root / "intake-target" / "t-intake").is_dir()
-    # workspace skeleton
     ws = tmp_root / "intake-target" / "t-intake"
     assert (ws / "AGENTS.md").exists() and (ws / ".opencode" / "agents").is_dir()
     assert (ws / "shared" / "status.md").exists()
-    # submit without any document
+    # No GitHub repo connected yet: submit is a 400 and starts nothing.
     r = client.post(f"/api/projects/{pid}/submit")
-    assert r.status_code == 400
-    # upload a document
-    files = {"files": ("requirements.md", b"# Req\nFR1: do a thing", "text/markdown")}
-    r = client.post(f"/api/projects/{pid}/documents", files=files)
-    assert r.status_code == 200, r.text
-    res = r.json()["results"][0]
-    assert res["ok"] and res["extracted_chars"] > 0 and "FR1" in res["preview"]
-    # documents listed
-    docs = client.get(f"/api/projects/{pid}/documents").json()
-    assert len(docs) == 1 and docs[0]["title"] == "requirements.md"
-    assert (ws / "requirements" / "requirements.md").exists()
-    # submit now works and creates Stage-1 tasks
+    assert r.status_code == 400, r.text
+    assert "GitHub" in r.text
+    # Old upload endpoint must be gone (404), not merely deprecated.
+    r = client.post(
+        f"/api/projects/{pid}/documents",
+        files={"files": ("requirements.md", b"# Req", "text/markdown")},
+    )
+    assert r.status_code == 404, r.text
+    # Still no tasks, still awaiting_requirements.
+    assert client.get(f"/api/tasks", params={"project_id": pid}).json() == []
+    detail = client.get(f"/api/projects/{pid}").json()
+    assert detail["status"] == "awaiting_requirements"
+
+
+def test_submit_onboards_only_with_github(client, tmp_root, monkeypatch):
+    """With a (mocked) GitHub repo, submit only discovers/onboards: no phase
+    start, no tasks created, status unchanged."""
+    import app.intake.router as intake_router
+
+    r = client.post(
+        "/api/projects",
+        json={"name": "Onboard Only", "target_directory": str(tmp_root / "onboard-target")},
+    )
+    assert r.status_code == 201, r.text
+    pid = r.json()["id"]
+
+    from app.db import db_session
+
+    with db_session() as db:
+        p = db.query(Project).filter_by(id=pid).first()
+        p.github_repo_url = "https://github.com/test-org/test-repo"
+        p.github_working_branch = "main"
+        p.github_default_branch = "main"
+        db.commit()
+
+    monkeypatch.setattr(
+        intake_router,
+        "verify_repository",
+        lambda url, branch=None, token=None: {
+            "branch_sha": "a" * 40,
+            "default_branch": "main",
+            "repository_url": url,
+        },
+    )
+    monkeypatch.setattr(intake_router, "ensure_repo_checkout", lambda *a, **k: None)
+    monkeypatch.setattr(intake_router, "resolve_git_token", lambda *a, **k: None)
+
     r = client.post(f"/api/projects/{pid}/submit")
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["status"] == "analysis" and body["tasks_created"] == 3
-    tasks = client.get(f"/api/tasks", params={"project_id": pid}).json()
-    keys = {t["task_key"] for t in tasks}
-    assert {"ANL-1", "ANL-2", "ANL-3"} <= keys
-    # pause / resume
-    assert client.post(f"/api/projects/{pid}/pause").json()["paused"] is True
-    assert client.post(f"/api/projects/{pid}/resume").json()["paused"] is False
+    assert body["phase_started"] is False
+    assert body["tasks_created"] == 0
+    assert body["status"] == "awaiting_requirements"
+    assert body["commit_sha"] == "a" * 40
+    assert "discovery" in body
+    # Still no executable tasks; a phase must be started explicitly.
+    assert client.get(f"/api/tasks", params={"project_id": pid}).json() == []
+    detail = client.get(f"/api/projects/{pid}").json()
+    assert detail["status"] == "awaiting_requirements"
 
 
 def test_project_slug_collision(client, tmp_root):
@@ -129,10 +174,11 @@ def test_project_slug_collision(client, tmp_root):
     r1 = client.post("/api/projects", json=base)
     r2 = client.post("/api/projects", json=base)
     assert r1.status_code == 201
-    # duplicate project names are rejected to avoid ambiguous project records
     assert r2.status_code == 409
-    # different name that would slug-collide still gets unique slug
-    r3 = client.post("/api/projects", json={"name": "Same  Name!", "target_directory": str(tmp_root / "slug-target2")})
+    r3 = client.post(
+        "/api/projects",
+        json={"name": "Same  Name!", "target_directory": str(tmp_root / "slug-target2")},
+    )
     assert r3.status_code == 201
     assert r1.json()["slug"] != r3.json()["slug"]
 
@@ -147,25 +193,26 @@ def test_document_content_traversal_rejected(client, tmp_root):
 def test_fs_dirs(client, tmp_root):
     r = client.get("/api/fs/dirs")
     assert r.status_code == 200 and "roots" in r.json()
-    r = client.get("/api/fs/dirs", params={"path": "C:\\\\definitely-not-here-xyz"})
+    r = client.get("/api/fs/dirs", params={"path": "C:\\definitely-not-here-xyz"})
     assert r.status_code in (403, 404)
 
 
 def test_approval_decide_is_gone_and_archive_is_read_only(client, tmp_root):
-    # Approval rows are now historical only; the human decision endpoint is gone.
     r = client.post("/api/projects", json={"name": "Appr", "target_directory": str(tmp_root / "appr")})
     pid = r.json()["id"]
     from app.db import db_session
     from app.orchestrator.stages import create_approval
     from app.models import Approval, Project
+
     with db_session() as db:
         project = db.query(Project).filter_by(id=pid).first()
         a = create_approval(db, project, "analysis", "test gate", "body")
         aid = a.id
-    r = client.post(f"/api/approvals/{aid}/decide",
-                    json={"decision": "approved", "note": "looks good", "decided_by": "ceo"})
+    r = client.post(
+        f"/api/approvals/{aid}/decide",
+        json={"decision": "approved", "note": "looks good", "decided_by": "ceo"},
+    )
     assert r.status_code == 410, r.text
-    # The rejected call must not mutate the preserved history row.
     with db_session() as db:
         row = db.query(Approval).filter_by(id=aid).first()
         assert row is not None and row.status == "pending"
@@ -175,18 +222,26 @@ def test_approval_decide_is_gone_and_archive_is_read_only(client, tmp_root):
 
 
 def test_task_patch_retry(client, tmp_root):
+    """Task create/update API itself still works; it no longer depends on the
+    removed upload/submit flow."""
+    from app.db import db_session
+    from app.models import Task, new_id
+
     r = client.post("/api/projects", json={"name": "TaskP", "target_directory": str(tmp_root / "taskp")})
     pid = r.json()["id"]
-    files = {"files": ("r.txt", b"FR1", "text/plain")}
-    client.post(f"/api/projects/{pid}/documents", files=files)
-    client.post(f"/api/projects/{pid}/submit")
-    tasks = client.get("/api/tasks", params={"project_id": pid}).json()
-    t = tasks[0]
-    r = client.patch(f"/api/tasks/{t['id']}", json={"status": "backlog"})
+    with db_session() as db:
+        t = Task(
+            id=new_id("tsk"), project_id=pid, task_key="ANL-1", title="t",
+            status="backlog", type="requirement", phase="analysis",
+        )
+        db.add(t)
+        db.commit()
+        tid = t.id
+    r = client.patch(f"/api/tasks/{tid}", json={"status": "backlog"})
     assert r.status_code == 200 and r.json()["status"] == "backlog"
-    r = client.patch(f"/api/tasks/{t['id']}", json={"status": "not-a-status"})
+    r = client.patch(f"/api/tasks/{tid}", json={"status": "not-a-status"})
     assert r.status_code == 400
-    r = client.patch(f"/api/tasks/{t['id']}", json={"priority": "high"})
+    r = client.patch(f"/api/tasks/{tid}", json={"priority": "high"})
     assert r.json()["priority"] == "high"
 
 
@@ -194,81 +249,94 @@ def test_sample_requirement_download(client):
     r = client.get("/api/sample-requirement")
     assert r.status_code == 200
     assert "attachment" in r.headers.get("content-disposition", "").lower()
-    assert "sample-requirement.md" in r.headers.get("content-disposition", "")
+    assert "sample-requirement.md" in r.headers.get("content-disposition", "").lower()
     assert "Project Overview" in r.text
     assert "Acceptance Criteria" in r.text
 
 
 def test_delete_project_removes_records_and_workspace(client, tmp_root):
-    r = client.post("/api/projects", json={
-        "name": "Delete Me", "target_directory": str(tmp_root / "del-target")})
+    r = client.post(
+        "/api/projects",
+        json={"name": "Delete Me", "target_directory": str(tmp_root / "del-target")},
+    )
     assert r.status_code == 201
     pid = r.json()["id"]
     ws = tmp_root / "del-target" / "delete-me"
     assert ws.exists()
-    # upload doc so there are related rows
-    files = {"files": ("req.md", b"# Req\nhello", "text/markdown")}
-    assert client.post(f"/api/projects/{pid}/documents", files=files).status_code == 200
-    client.post(f"/api/projects/{pid}/submit")
-
     r = client.delete(f"/api/projects/{pid}")
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["deleted"] is True and body["workspace_removed"] is True
     assert not ws.exists()
     assert client.get(f"/api/projects/{pid}").status_code == 404
-    # related records gone (deletion event may remain as audit trail)
     assert client.get("/api/tasks", params={"project_id": pid}).json() == []
     remaining_activity = client.get("/api/activity", params={"project_id": pid}).json()
     assert all(e["type"] == "project.deleted" for e in remaining_activity)
 
 
 def test_delete_project_rejects_running_execution(client, tmp_root):
-    r = client.post("/api/projects", json={
-        "name": "Busy", "target_directory": str(tmp_root / "busy-target")})
-    pid = r.json()["id"]
-    files = {"files": ("r.txt", b"FR1", "text/plain")}
-    client.post(f"/api/projects/{pid}/documents", files=files)
-    client.post(f"/api/projects/{pid}/submit")
-    task = client.get("/api/tasks", params={"project_id": pid}).json()[0]
     from app.db import db_session
-    from app.models import TaskExecution, new_id, now_ms
+    from app.models import Task, TaskExecution, new_id, now_ms
+
+    r = client.post("/api/projects", json={"name": "Busy", "target_directory": str(tmp_root / "busy-target")})
+    pid = r.json()["id"]
     with db_session() as db:
-        db.add(TaskExecution(id=new_id("exe"), task_id=task["id"], status="running", locked_at=now_ms()))
+        t = Task(
+            id=new_id("tsk"), project_id=pid, task_key="ANL-1", title="t",
+            status="in_progress", type="requirement", phase="analysis",
+        )
+        db.add(t)
+        db.flush()
+        db.add(TaskExecution(id=new_id("exe"), task_id=t.id, status="running", locked_at=now_ms()))
         db.commit()
     r = client.delete(f"/api/projects/{pid}")
     assert r.status_code == 409
     assert "running" in r.json()["detail"].lower()
 
 
-def test_submit_creates_requirement_registry(client, tmp_root):
-    r = client.post("/api/projects", json={
-        "name": "ReqReg", "target_directory": str(tmp_root / "reqreg-target")})
+def test_submit_creates_requirement_registry(client, tmp_root, monkeypatch):
+    """Submit no longer builds a requirement registry from uploads. Requirements
+    come from repository discovery/analysis inside a started phase; submit alone
+    creates none and starts no phase."""
+    import app.intake.router as intake_router
+
+    r = client.post(
+        "/api/projects",
+        json={"name": "ReqReg", "target_directory": str(tmp_root / "reqreg-target")},
+    )
     assert r.status_code == 201
     pid = r.json()["id"]
-    ws = tmp_root / "reqreg-target" / "reqreg"
-    doc = ("# Requirements\n\n## Authentication\n- Users can sign up and log in.\n- Admins manage users.\n\n## Tasks\n- Create task with title and priority.\n- Filter tasks by status.\n\n## Non-functional\n- Passwords hashed; RBAC enforced.\n- Pages load within 2 seconds.\n")
-    files = {"files": ("requirements.md", doc.encode(), "text/markdown")}
-    assert client.post(f"/api/projects/{pid}/documents", files=files).status_code == 200
+
+    from app.db import db_session
+
+    with db_session() as db:
+        p = db.query(Project).filter_by(id=pid).first()
+        p.github_repo_url = "https://github.com/test-org/test-repo"
+        p.github_working_branch = "main"
+        p.github_default_branch = "main"
+        db.commit()
+
+    monkeypatch.setattr(
+        intake_router,
+        "verify_repository",
+        lambda url, branch=None, token=None: {
+            "branch_sha": "b" * 40,
+            "default_branch": "main",
+            "repository_url": url,
+        },
+    )
+    monkeypatch.setattr(intake_router, "ensure_repo_checkout", lambda *a, **k: None)
+    monkeypatch.setattr(intake_router, "resolve_git_token", lambda *a, **k: None)
+
     r = client.post(f"/api/projects/{pid}/submit")
     assert r.status_code == 200, r.text
     body = r.json()
-    assert "requirements_created" in body
-    assert body["requirements_created"] >= 4
-    # list requirements
+    assert body["phase_started"] is False
+    assert body["tasks_created"] == 0
     rr = client.get(f"/api/projects/{pid}/requirements")
     assert rr.status_code == 200
     data = rr.json()
-    assert data["count"] == body["requirements_created"]
-    keys = [x["req_key"] for x in data["requirements"]]
-    assert keys == sorted(keys) and keys[0] == "REQ-1"
-    # coverage matrix
-    cc = client.get(f"/api/projects/{pid}/requirements/coverage")
-    assert cc.status_code == 200
-    cov = cc.json()
-    assert cov["total_requirements"] == body["requirements_created"]
-    assert cov["coverage_pct"] == 0.0
-    assert cov["total_coverage_links"] == body["requirements_created"]
+    assert data["count"] == 0
 
 
 def test_link_requirement_coverage_marks_covered(client, tmp_root, monkeypatch):
@@ -277,27 +345,39 @@ def test_link_requirement_coverage_marks_covered(client, tmp_root, monkeypatch):
     from app.orchestrator.report import parse_task_report
     from app.orchestrator import service
 
-    r = client.post("/api/projects", json={
-        "name": "LinkCov", "target_directory": str(tmp_root / "linkcov-target")})
+    r = client.post(
+        "/api/projects",
+        json={"name": "LinkCov", "target_directory": str(tmp_root / "linkcov-target")},
+    )
     assert r.status_code == 201
     pid = r.json()["id"]
-    files = {"files": ("requirements.md", b"# Req\n- Users can sign up and log in.\n- Admins manage users.", "text/markdown")}
-    client.post(f"/api/projects/{pid}/documents", files=files)
-    client.post(f"/api/projects/{pid}/submit")
 
     with db_session() as db:
-        task = Task(id=new_id("task"), project_id=pid, task_key="DEV-X",
-                    title="do thing", status="in_progress")
+        req = Requirement(
+            id=new_id("req"), project_id=pid, req_key="REQ-1", title="t",
+            description="d", status="open",
+        )
+        db.add(req)
+        db.commit()
+        task = Task(
+            id=new_id("task"), project_id=pid, task_key="DEV-X",
+            title="do thing", status="in_progress",
+        )
         db.add(task)
         db.flush()
-        dlv = TaskDeliverable(id=new_id("dlv"), task_id=task.id, project_id=pid,
-                              summary="done", files_changed=["app.py"], test_results="pytest ok")
+        dlv = TaskDeliverable(
+            id=new_id("dlv"), task_id=task.id, project_id=pid,
+            summary="done", files_changed=["app.py"], test_results="pytest ok",
+        )
         db.add(dlv)
         db.commit()
         report = parse_task_report(
             "=== TASK REPORT ===\nTASK: DEV-X\nSTATUS: DONE\nFILES CHANGED:\n - app.py\n"
-            "REQUIREMENTS COVERED:\n - REQ-1\nSUMMARY: done\nVERIFICATION:\n - command: pytest\n   result: ok\n"
-            "KNOWN LIMITATIONS:\n - none\nOPEN QUESTIONS:\n - none\n=== END REPORT ===")
+            "REQUIREMENTS COVERED:\n - REQ-1\n"
+            "SUMMARY: done\n"
+            "VERIFICATION:\n - command: pytest\n   result: ok\n"
+            "KNOWN LIMITATIONS:\n - none\nOPEN QUESTIONS:\n - none\n=== END REPORT ==="
+        )
         assert report.requirements_covered == ["REQ-1"]
         service._link_requirement_coverage(db, task, report, dlv)
         db.commit()

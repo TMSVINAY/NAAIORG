@@ -71,8 +71,15 @@ class OpenCodeClient:
         await self._request("POST", f"/api/session/{session_id}/interrupt")
 
     async def permission_reply(self, session_id: str, request_id: str, reply: str) -> None:
+        """Answer one permission request.
+
+        OpenCode v2.2.0 accepts ``{"decision": "once"|"always"|"reject"}``.
+        Any other value is mapped to ``reject`` so a typo can never allow a
+        write.
+        """
+        decision = reply if reply in ("once", "always", "reject") else "reject"
         await self._request("POST", f"/api/session/{session_id}/permission/{request_id}/reply",
-                            json={"reply": reply})
+                            json={"decision": decision})
 
     async def event_stream(self) -> AsyncIterator[dict[str, Any]]:
         async with self._client.stream("GET", "/api/event") as resp:

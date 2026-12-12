@@ -39,8 +39,31 @@ from ..models import (
 )
 from ..notifications.service import notify_major
 from ..opencode.client import OpenCodeClient
-from ..org.catalog import AGENT_BY_KEY
+from ..org.catalog import AGENT_BY_KEY, agent_def, is_active_agent_key
+from ..governance.policy import PermissionDecision, scopes_overlap
 from ..tasks.engine import claim_execution, complete_execution, fail_execution, ready_tasks
+from . import lease as dispatcher_lease
+from .lifecycle import (
+    active_agent_counts,
+    active_executions,
+    close_orphan,
+    is_terminal,
+    transition,
+)
+from .permissions import (
+    STAGE_REPAIR_SCOPES,
+    claim_path,
+    decide,
+    grants_for_task,
+    normalise_resource,
+    parse_permission_request,
+    record_decision,
+    release_claims,
+    renew_claims,
+    snapshot_workspace,
+    sweep_expired_claims,
+    verify_and_recover,
+)
 from ..tickets.service import active_ticket_project_ids, on_task_completed
 from .prompts import build_task_packet
 from .pubsub import bus  # noqa: F401  (re-exported)
@@ -56,7 +79,6 @@ from .stages import (
     STAGE_BY_KEY,
     STAGES,
     agent_id_for,
-    create_stage_tasks,
     default_agent_for_type,
     recompute_progress,
     stage_tasks,
@@ -83,22 +105,16 @@ TOP_AGENT_KEY = "chief-ai-officer"
 # saturated (work stealing). Restricted to the same discipline so write scopes
 # and quality expectations still hold — never an arbitrary agent.
 TYPE_ELIGIBLE_AGENTS: dict[str, tuple[str, ...]] = {
-    "requirement": ("business-analyst", "product-manager"),
-    "architecture": ("solution-architect", "api-architect", "database-architect",
-                     "ui-ux-architect"),
-    "development": ("backend-developer", "frontend-developer", "database-developer",
-                    "integration-engineer"),
-    "frontend": ("frontend-developer", "ui-ux-architect"),
-    "backend": ("backend-developer", "database-developer"),
-    "database": ("database-developer", "database-architect"),
-    "testing": ("functional-tester", "regression-tester", "api-tester",
-                "performance-tester", "ui-automation-tester"),
-    "security": ("app-security-auditor", "code-security-reviewer",
-                 "dependency-security-auditor", "security-manager"),
-    "devops": ("deployment-engineer", "docker-engineer", "infrastructure-engineer",
-               "ci-cd-engineer"),
-    "documentation": ("technical-writer", "api-documenter",
-                      "user-documentation-writer", "documentation-manager"),
+    "requirement": ("product-manager",),
+    "architecture": ("solution-architect", "ui-ux-designer"),
+    "development": ("backend-developer", "frontend-developer", "database-engineer"),
+    "frontend": ("frontend-developer",),
+    "backend": ("backend-developer", "database-engineer"),
+    "database": ("database-engineer",),
+    "testing": ("qa-engineer",),
+    "security": ("security-engineer",),
+    "devops": ("devops-engineer",),
+    "documentation": ("technical-writer",),
     "release": ("release-manager", "cto"),
     "management": ("chief-ai-officer", "engineering-manager", "cto"),
 }
@@ -121,10 +137,21 @@ _waiters: dict[str, asyncio.Future] = {}       # sessionID -> future
 _agent_runs: dict[str, int] = {}
 _busy_agents: set[str] = set()                 # agents with >= 1 running execution
 _scheduled_tasks: set[str] = set()             # tasks already handed to a session
+_file_snapshots: dict[str, dict] = {}          # sessionID -> workspace snapshot
 _rr_cursor = 0                                 # per-project fairness rotation
 _last_action_written: dict[str, float] = {}    # agent id -> last db write time
 _oc: Optional[OpenCodeClient] = None
 _tasks_spawned = 0
+
+# Phase 3 M1: durable execution ownership + the single dispatcher lease.
+_instance_id = dispatcher_lease.INSTANCE_ID
+_lease_held = False
+# True only when this process went through start_orchestrator(). Tests call the
+# worker functions directly, so the lease gate must not apply to them.
+_lease_required = False
+_last_lease_renew = 0.0
+LEASE_TTL_S = int(os.environ.get("ORCH_LEASE_TTL_S", "60"))
+LEASE_RENEW_S = max(5, LEASE_TTL_S // 3)
 
 _stop = asyncio.Event()
 _main_task: Optional[asyncio.Task] = None
@@ -140,7 +167,7 @@ def _enabled() -> bool:
 # ---------------------------------------------------------------------------
 
 async def start_orchestrator() -> None:
-    global _main_task, _oc
+    global _main_task, _oc, _lease_held, _lease_required
     if not _enabled():
         log.info("orchestrator dispatch disabled (ORCH_DISPATCH_ENABLED)")
         return
@@ -150,13 +177,61 @@ async def start_orchestrator() -> None:
     except Exception as e:  # noqa: BLE001 — keep API up even if OpenCode creds missing
         log.error("cannot init OpenCodeClient: %s", e)
         _oc = None
+    _lease_required = True
+    if not _acquire_lease():
+        log.warning(
+            "another orchestrator instance holds the dispatcher lease; this process "
+            "serves the API but stays standby and will not dispatch"
+        )
+        return
     recover_on_boot()
     _main_task = asyncio.create_task(_loop(), name="orchestrator-loop")
-    log.info("orchestrator started")
+    log.info("orchestrator started (instance %s)", _instance_id)
+
+
+def _acquire_lease() -> bool:
+    """Take the single dispatcher lease. False means another process owns it."""
+    global _lease_held, _last_lease_renew
+    try:
+        with db_session() as db:
+            _lease_held = dispatcher_lease.acquire(
+                db, instance_id=_instance_id, ttl_s=LEASE_TTL_S
+            )
+            if not _lease_held:
+                info = dispatcher_lease.holder(db)
+                log.warning("lease held by %s", info)
+        _last_lease_renew = time.time()
+        return _lease_held
+    except Exception as e:  # noqa: BLE001 — never take the API down for a lease
+        log.error("could not acquire the dispatcher lease: %s", e)
+        _lease_held = False
+        return False
+
+
+def _renew_lease() -> None:
+    """Renew the lease on a timer. Losing it stops dispatch and event handling."""
+    global _lease_held, _last_lease_renew
+    if not _lease_held:
+        return
+    if time.time() - _last_lease_renew < LEASE_RENEW_S:
+        return
+    try:
+        with db_session() as db:
+            _lease_held = dispatcher_lease.renew(
+                db, instance_id=_instance_id, ttl_s=LEASE_TTL_S
+            )
+        _last_lease_renew = time.time()
+        if not _lease_held:
+            log.error(
+                "dispatcher lease lost by %s; dispatch and event handling stop",
+                _instance_id,
+            )
+    except Exception as e:  # noqa: BLE001
+        log.warning("lease renewal failed: %s", e)
 
 
 async def stop_orchestrator() -> None:
-    global _main_task
+    global _main_task, _lease_held
     _stop.set()
     if _main_task:
         _main_task.cancel()
@@ -170,22 +245,43 @@ async def stop_orchestrator() -> None:
         except Exception:  # noqa: BLE001
             pass
     _main_task = None
+    if _lease_held:
+        try:
+            with db_session() as db:
+                dispatcher_lease.release(db, instance_id=_instance_id)
+        except Exception as e:  # noqa: BLE001
+            log.warning("lease release failed: %s", e)
+        _lease_held = False
     log.info("orchestrator stopped")
 
 
 def recover_on_boot() -> None:
-    """Release orphaned executions + requeue their tasks (milestone-1 §6.12)."""
+    """Close executions left open by a previous process (Phase 3 M1).
+
+    M1 does not talk to the OpenCode server yet: it only ends the durable
+    lifecycle of every row a dead process left open, with a recorded reason, so
+    no task is dispatched on top of an undecided execution. Orphan-session
+    reconciliation and re-attachment are milestone M2.
+    """
     try:
         with db_session() as db:
-            cutoff = now_ms() - RECOVERY_STALE_MS
-            stale = (db.query(TaskExecution)
-                     .filter(TaskExecution.status == "running")
-                     .all())
-            for exe in stale:
-                task = db.query(Task).filter_by(id=exe.task_id).first()
-                exe.status = "interrupted"
+            for exe in active_executions(db):
+                previous_owner = exe.instance_id
+                state_at_boot = exe.state
+                close_orphan(
+                    db, exe,
+                    reason_code="restart_orphan",
+                    actor="orchestrator",
+                    detail={"previous_instance": previous_owner,
+                            "state_at_boot": state_at_boot},
+                    to_state="cancelled",
+                )
+                exe = db.query(TaskExecution).filter_by(id=exe.id).first()
+                if exe is None:
+                    continue
                 exe.error = (exe.error or "") + " [orchestrator restart: orphaned execution]"
-                exe.finished_at = now_ms()
+                exe.finished_at = exe.finished_at or now_ms()
+                task = db.query(Task).filter_by(id=exe.task_id).first()
                 if task and task.status in ("in_progress", "assigned"):
                     task.status = "backlog"
                     task.ready_at = now_ms()
@@ -195,9 +291,8 @@ def recover_on_boot() -> None:
                     if agent and agent.status == "working":
                         agent.status = "idle"
                         agent.current_task_id = None
-            # Safety net: any agent stuck "working" with no running execution.
-            running_agent_ids = {r[0] for r in db.query(TaskExecution.agent_id)
-                                 .filter(TaskExecution.status == "running", TaskExecution.agent_id.isnot(None)).all()}
+            # Safety net: any agent stuck "working" with no active execution.
+            running_agent_ids = set(active_agent_counts(db))
             stuck = db.query(Agent).filter(Agent.status == "working").all()
             for a in stuck:
                 if a.id not in running_agent_ids:
@@ -235,6 +330,7 @@ async def _loop() -> None:
 def _tick() -> None:
     """One scheduling pass: stage driver first, then watchdog, cleanup, dispatch."""
     global _emergency_active
+    _renew_lease()
     try:
         from ..governance.state import is_emergency_stopped
 
@@ -271,6 +367,12 @@ def _tick() -> None:
         _recover_stalled_projects()
     except Exception as e:  # noqa: BLE001
         log.warning("stall recovery error: %s", e)
+    try:
+        with db_session() as db:
+            sweep_expired_claims(db)
+            db.commit()
+    except Exception as e:  # noqa: BLE001
+        log.warning("claim sweep failed: %s", e)
     _dispatch()
 
 
@@ -371,7 +473,8 @@ def _resolve_questions() -> None:
 def _alternate_agent(db: Session, task: Task) -> Optional[Agent]:
     """Pick a different idle agent, preferring the type's default specialist."""
     wanted = default_agent_for_type(task.type)
-    idle = db.query(Agent).filter(Agent.status == "idle").all()
+    idle = db.query(Agent).filter(Agent.status == "idle",
+                                Agent.status != "retired").all()
     for agent in idle:
         if agent.id != task.assigned_agent_id and agent.agent_key == wanted:
             return agent
@@ -681,8 +784,7 @@ def _raise_top_recovery(db: Session, project: Project, stage, tasks) -> None:
             "2. Diagnose the real blocker (missing artifact, wrong path, failed "
             "verification, conflicting reports).\n"
             "3. Fix it end to end: create/repair the missing deliverables "
-            "yourself - you may read, create and edit any file in the project "
-            "workspace.\n"
+            "yourself - write only inside the folders granted to this task.\n"
             "4. Make the stage's remaining deliverables complete and verified "
             "with real commands/output.\n"
             "5. Only if the blocker is a genuine business decision, report "
@@ -691,6 +793,7 @@ def _raise_top_recovery(db: Session, project: Project, stage, tasks) -> None:
         ),
         type="management", assigned_agent_id=top_agent_id, priority="critical",
         phase=stage.key, status="backlog",
+        write_grants=list(STAGE_REPAIR_SCOPES.get(stage.key, [])),
         definition_of_done=(
             f"Stage '{stage.key}' unblocked and its deliverables complete and "
             "verified; the project advances."
@@ -772,7 +875,7 @@ def _stage_driver() -> None:
             if project.paused_at:
                 continue
             try:
-                _advance_project(db, project)
+                _detect_phase_completion(db, project)
             except Exception as e:  # noqa: BLE001
                 log.exception("stage driver error for %s: %s", project.id, e)
         db.commit()
@@ -795,8 +898,17 @@ def _normalise_project_status(db: Session, project: Project) -> str:
     return status
 
 
-def _advance_project(db: Session, project: Project) -> None:
-    """Advance a project automatically when its current stage is complete."""
+def _detect_phase_completion(db: Session, project: Project) -> None:
+    """Detect phase completion only. Never start or create the next phase.
+
+    Tasks are created exactly once, by the user-initiated manual phase start
+    (``start_phase`` in ``projects/router.py``). If this driver sees a live
+    status with no tasks, it leaves the project untouched so project
+    creation, repository connection and documentation discovery can never
+    start development. When every task of the active phase is complete, the
+    driver records ``stage.complete`` once and stops; the user must press
+    "complete" and then explicitly start the next phase.
+    """
     status = _normalise_project_status(db, project)
     stage = STAGE_BY_KEY.get(status)
     if not stage:
@@ -804,22 +916,20 @@ def _advance_project(db: Session, project: Project) -> None:
 
     tasks = stage_tasks(db, project.id, stage.key)
     if not tasks:
-        create_stage_tasks(db, project, stage.key)
-        tasks = stage_tasks(db, project.id, stage.key)
-        if not tasks:
-            return
+        # No manually started phase => no executable work. Do not create tasks.
+        return
 
     if not _stage_complete(db, project, stage):
         return
 
-    if stage.key == "security" and not _security_clear(db, project, stage):
-        return
-
-    if stage.next_key is None:
-        _complete_project(db, project)
-        return
-
-    _advance_stage(db, project, stage.next_key, stage.key)
+    # Acceptance criteria passed: record completion exactly once and wait
+    # for the user's explicit phase completion / next-phase start.
+    emit(db, "stage.complete",
+         f"Stage {stage.key} complete for project {project.id}",
+         project_id=project.id,
+         payload={"stage": stage.key, "tasks": len(tasks),
+                  "next_action": "awaiting_user_phase_completion"},
+         commit=False)
 
 
 def _stage_complete(db: Session, project: Project, stage) -> bool:
@@ -1073,12 +1183,8 @@ def _complete_project(db: Session, project: Project) -> bool:
     return True
 
 
-def _advance_stage(db: Session, project: Project, next_key: str, from_key: str) -> None:
-    """Move to the next live stage. 'completed' is not a stage key."""
-    if next_key not in STAGE_BY_KEY:
-        raise ValueError(f"unknown stage: {next_key}")
-    _set_status(db, project, next_key)
-    created = create_stage_tasks(db, project, next_key)
+# NOTE: there is deliberately no stage-advance helper. The next major phase
+# is created only when the user calls POST /api/projects/{id}/phases/{n}/start.
     emit(db, "stage.advanced", f"Stage {from_key} -> {next_key} ({len(created)} tasks)",
          project_id=project.id, payload={"from": from_key, "to": next_key}, commit=False)
     from_label = STAGE_BY_KEY[from_key].label if from_key in STAGE_BY_KEY else from_key
@@ -1107,9 +1213,32 @@ def _set_status(db: Session, project: Project, status: str) -> None:
 # dispatcher
 # ---------------------------------------------------------------------------
 
+def _sync_agent_runs(db: Session) -> None:
+    """Make the in-memory counters at least as large as the durable truth.
+
+    After a restart the dicts are empty while rows still say active. Reading the
+    counts from the database stops a fresh process from over-dispatching.
+    """
+    try:
+        durable = active_agent_counts(db)
+    except Exception as exc:  # noqa: BLE001 - never stop dispatch for a read error
+        log.warning("cannot read active execution counts: %s", exc)
+        return
+    for agent_id, count in durable.items():
+        if _agent_runs.get(agent_id, 0) < count:
+            _agent_runs[agent_id] = count
+            _busy_agents.add(agent_id)
+    for agent_id in list(_agent_runs):
+        if _agent_runs[agent_id] <= 0:
+            _agent_runs.pop(agent_id, None)
+            _busy_agents.discard(agent_id)
+
+
 def _dispatch() -> None:
     global _rr_cursor
     if _oc is None or _emergency_active:
+        return
+    if _lease_required and not _lease_held:
         return
     settings = get_settings()
     with db_session() as db:
@@ -1117,6 +1246,7 @@ def _dispatch() -> None:
 
         if is_emergency_stopped(db):
             return
+        _sync_agent_runs(db)
         # Global safety ceiling, counted in running executions (not agents).
         capacity = settings.max_concurrent_executions - sum(_agent_runs.values())
         if capacity <= 0:
@@ -1139,7 +1269,7 @@ def _dispatch() -> None:
         if not projects:
             return
 
-        agents = db.query(Agent).all()
+        agents = db.query(Agent).filter(Agent.status != "retired").all()
         by_id = {a.id: a for a in agents}
         by_key = {a.agent_key: a for a in agents if a.agent_key}
 
@@ -1171,6 +1301,8 @@ def _dispatch() -> None:
                     task = db.query(Task).filter_by(id=task_id).first()
                     if task is None or task.status not in ("backlog", "assigned"):
                         task_ids.remove(task_id)
+                        continue
+                    if _scope_conflict(db, project_id, task, by_id):
                         continue
                     agent, stolen = _select_agent(task, by_id, by_key)
                     if agent is None:
@@ -1211,6 +1343,46 @@ def _swallow(fut: asyncio.Task) -> None:
         log.error("execution task error: %s", exc)
 
 
+def _scope_for_agent(agent: Agent | None) -> list[str]:
+    if agent is None:
+        return []
+    spec = agent_def(agent.agent_key)
+    return list(spec.write_scope) if spec else []
+
+
+def _scope_conflict(db: Session, project_id: str, task: Task,
+                    by_id: dict[str, Agent]) -> bool:
+    """True when another running agent may write the same folders.
+
+    Two agents with overlapping write scopes never run at the same time in one
+    project. The same agent may run its own tasks in parallel; per-file claims
+    guard those.
+    """
+    owner = by_id.get(task.assigned_agent_id) if task.assigned_agent_id else None
+    scope = _scope_for_agent(owner)
+    if not scope:
+        return False
+    running = (db.query(Task)
+               .filter(Task.project_id == project_id,
+                       Task.status.in_(("in_progress", "assigned")))
+               .all())
+    running_ids = {t.id for t in running} | set(_scheduled_tasks)
+    if not running_ids:
+        return False
+    for other_id in running_ids:
+        if other_id == task.id:
+            continue
+        other = db.query(Task).filter_by(id=other_id).first()
+        if other is None or other.project_id != project_id:
+            continue
+        other_agent = by_id.get(other.assigned_agent_id) if other.assigned_agent_id else None
+        if other_agent is None or (owner is not None and other_agent.id == owner.id):
+            continue
+        if scopes_overlap(scope, _scope_for_agent(other_agent)):
+            return True
+    return False
+
+
 def _agent_limit(agent: Agent) -> int:
     """Maximum concurrent executions for one agent (seeded per agent)."""
     try:
@@ -1246,8 +1418,8 @@ def _select_agent(task: Task, by_id: dict[str, Agent],
     (None, False) when every eligible agent is saturated.
     """
     owner = by_id.get(task.assigned_agent_id) if task.assigned_agent_id else None
-    if (owner is not None and owner.agent_key in AGENT_BY_KEY
-            and _agent_slots(owner) > 0):
+    if (owner is not None and is_active_agent_key(owner.agent_key)
+            and owner.status != "retired" and _agent_slots(owner) > 0):
         return owner, False
 
     candidates: list[str] = []
@@ -1262,7 +1434,7 @@ def _select_agent(task: Task, by_id: dict[str, Agent],
             continue
         seen.add(key)
         agent = by_key.get(key)
-        if agent is None or agent.agent_key not in AGENT_BY_KEY:
+        if agent is None or not is_active_agent_key(agent.agent_key):
             continue
         if owner is not None and agent.id == owner.id:
             continue
@@ -1313,12 +1485,22 @@ async def _execute(task_id: str, project_id: str, agent_id: str) -> None:
             return
         directory = project.workspace_path or "."
         agent_key = agent.agent_key
-        model_id = task.model_override or agent.model_id or DEFAULT_MODEL_TIERS["worker"]
+        from ..org.catalog import MODEL_BY_TASK_TYPE, MODEL_TIERS
+
+        routed_tier = MODEL_BY_TASK_TYPE.get(task.type)
+        routed_model = MODEL_TIERS.get(routed_tier) if routed_tier else None
+        # An explicit non-tier model set by the user wins. Otherwise route by
+        # task type, then fall back to the agent tier model.
+        admin_model = agent.model_id if agent.model_id not in MODEL_TIERS.values() else None
+        model_id = (task.model_override or admin_model or routed_model or agent.model_id
+                    or DEFAULT_MODEL_TIERS["worker"])
         if model_id.startswith("opencode/"):
             provider, _, name = model_id.partition("/")
         else:
             provider, name = "opencode", model_id
         packet = build_task_packet(db, task, project, agent)
+        grants = grants_for_task(task)
+        snapshot = snapshot_workspace(directory)
         agent.status = "working"
         agent.current_task_id = task.id
         agent.current_project_id = project.id
@@ -1328,8 +1510,37 @@ async def _execute(task_id: str, project_id: str, agent_id: str) -> None:
         emit(db, "task.assigned", f"{agent.name} assigned {task.task_key}",
              project_id=project.id, agent_id=agent.id, task_id=task.id, commit=True)
 
+    # Claim first, create the session second. The execution row is committed
+    # before any session exists, so a crash cannot leave an untracked session
+    # and a second worker cannot claim the same task.
     session_id: Optional[str] = None
     exe_id: Optional[str] = None
+    with db_session() as db:
+        task = db.query(Task).filter_by(id=task_id).first()
+        project = db.query(Project).filter_by(id=project_id).first()
+        if task is None:
+            return
+        # Queue wait ends at claim. Retry cooldowns and dependency release are
+        # both recorded, so backoff is not counted as queue latency.
+        eligible_at = max(task.ready_at or 0, task.next_attempt_at or 0) \
+            or task.created_at or now_ms()
+        claimed_at = now_ms()
+        queue_wait_ms = max(0, claimed_at - eligible_at)
+        try:
+            exe = claim_execution(db, task, agent_id, None, instance_id=_instance_id)
+        except RuntimeError as exc:
+            log.info("dispatch lost the claim for %s: %s", task.task_key, exc)
+            return
+        exe.queue_wait_ms = queue_wait_ms
+        exe.model_used = model_id
+        # Capture Git/repository + branch context for this execution (additive).
+        if project is not None:
+            exe.repository_id = project.github_repo_name or project.github_repo_url
+            exe.branch_name = project.github_working_branch or project.github_default_branch
+            exe.workspace_path = project.workspace_path
+        exe_id = exe.id
+        db.commit()
+
     try:
         session = await oc.create_session(
             title=f"{project.slug}:{task.task_key}", directory=directory,
@@ -1341,24 +1552,28 @@ async def _execute(task_id: str, project_id: str, agent_id: str) -> None:
         return
 
     with db_session() as db:
-        task = db.query(Task).filter_by(id=task_id).first()
-        project = db.query(Project).filter_by(id=project_id).first()
-        # Queue wait ends at claim. Retry cooldowns and dependency release are
-        # both recorded, so backoff is not counted as queue latency.
-        eligible_at = max(task.ready_at or 0, task.next_attempt_at or 0) \
-            or task.created_at or now_ms()
-        claimed_at = now_ms()
-        queue_wait_ms = max(0, claimed_at - eligible_at)
-        exe = claim_execution(db, task, agent_id, session_id)
-        exe.queue_wait_ms = queue_wait_ms
-        exe.model_used = model_id
-        # Capture Git/repository + branch context for this execution (additive).
-        if project is not None:
-            exe.repository_id = project.github_repo_name or project.github_repo_url
-            exe.branch_name = project.github_working_branch or project.github_default_branch
-            exe.workspace_path = project.workspace_path
-        exe_id = exe.id
+        exe = db.query(TaskExecution).filter_by(id=exe_id).first()
+        if exe is None:
+            log.error("execution row %s vanished before the prompt", exe_id)
+            return
+        exe.session_id = session_id
+        db.flush()
+        moved = transition(
+            db, exe, "running",
+            reason_code="session_created", actor="scheduler",
+            detail={"session_id": session_id, "attempt": exe.attempt},
+            project_id=project_id,
+        )
         db.commit()
+        if not moved:
+            # Another actor owns this execution now: never prompt it again.
+            log.warning("execution %s is no longer ours; stopping session %s",
+                        exe_id, session_id)
+            try:
+                await oc.interrupt(session_id)
+            except Exception:  # noqa: BLE001
+                pass
+            return
 
     # register waiter BEFORE dispatching the prompt
     loop = asyncio.get_running_loop()
@@ -1366,7 +1581,9 @@ async def _execute(task_id: str, project_id: str, agent_id: str) -> None:
     _waiters[session_id] = fut
     _sessions[session_id] = {"task_id": task_id, "project_id": project_id,
                              "agent_id": agent_id, "exe_id": exe_id,
+                             "workspace": directory, "grants": grants,
                              "started": time.time()}
+    _file_snapshots[session_id] = snapshot
 
     with db_session() as db:
         agent = db.query(Agent).filter_by(id=agent_id).first()
@@ -1394,10 +1611,47 @@ async def _execute(task_id: str, project_id: str, agent_id: str) -> None:
     finally:
         _waiters.pop(session_id, None)
         _sessions.pop(session_id, None)
+        try:
+            with db_session() as db:
+                release_claims(db, session_id=session_id, reason="finished")
+                db.commit()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("claim release failed for session %s: %s", session_id, exc)
 
+    post_snapshot = snapshot_workspace(directory)
     final_text = await _final_text(oc, session_id)
     report = parse_task_report(final_text)
     latency_ms = max(0, now_ms() - claimed_at)
+
+    # Independent check: the workspace must match the write policy, not the
+    # agent's report. Unauthorised changes are restored or quarantined.
+    violations: list[dict] = []
+    try:
+        with db_session() as db:
+            exe_row = db.query(TaskExecution).filter_by(id=exe_id).first()
+            violations = verify_and_recover(
+                db, execution=exe_row, project_id=project_id, task_id=task_id,
+                agent_key=agent_key, grants=grants, workspace=directory,
+                before=_file_snapshots.get(session_id), session_id=session_id,
+                after=post_snapshot,
+            )
+            db.commit()
+            for rec in violations:
+                if rec.get("status") == "allowed":
+                    continue
+                emit(db, "permission.violation",
+                     f"{agent_key} wrote outside its scope: {rec['path']} ({rec['status']})",
+                     project_id=project_id, agent_id=agent_id, task_id=task_id,
+                     session_id=session_id, payload=rec, commit=True)
+    except Exception as exc:  # noqa: BLE001 - never lose the report over the guard
+        log.warning("workspace guard failed for session %s: %s", session_id, exc)
+    finally:
+        _file_snapshots.pop(session_id, None)
+
+    blocked_changes = [v for v in violations if v.get("status") != "allowed"]
+    if blocked_changes:
+        failure = ("permission violation: " + ", ".join(
+            f"{v['path']} ({v['status']})" for v in blocked_changes[:5]))
 
     with db_session() as db:
         task = db.query(Task).filter_by(id=task_id).first()
@@ -1493,7 +1747,13 @@ def _complete(db: Session, task: Task, agent: Agent, exe: TaskExecution,
         task.status = "blocked"
         task.blocked_reason = reason[:500]
         task.next_attempt_at = None
-        exe.status = "failed"
+        if not is_terminal(exe.state):
+            transition(
+                db, exe, "failed",
+                reason_code="validation_failed", actor="system",
+                detail={"reason": reason[:400]},
+                task_status=None, project_id=task.project_id,
+            )
         exe.error = reason[:500]
         exe.finished_at = now_ms()
         agent.last_action = f"blocked on {task.task_key}: {reason[:120]}"
@@ -1549,7 +1809,12 @@ def _needs_clarification(db: Session, task: Task, agent: Agent, exe: TaskExecuti
     task.status = "blocked"
     task.blocked_reason = "waiting on autonomous clarification"
     task.next_attempt_at = None
-    exe.status = "succeeded"
+    if not is_terminal(exe.state):
+        transition(
+            db, exe, "completed",
+            reason_code="needs_clarification", actor="agent",
+            task_status="blocked", project_id=task.project_id,
+        )
     exe.finished_at = now_ms()
     agent.last_action = f"asked a question on {task.task_key}"
     questions = report.open_questions or [report.summary or "Unspecified clarification needed"]
@@ -1565,7 +1830,13 @@ def _blocked(db: Session, task: Task, agent: Agent, exe: TaskExecution,
     task.status = "blocked"
     task.blocked_reason = reason[:500]
     task.next_attempt_at = None
-    exe.status = "succeeded"  # agent executed fine; task is blocked by content
+    if not is_terminal(exe.state):
+        # The agent executed fine; the task is blocked by content.
+        transition(
+            db, exe, "completed",
+            reason_code="reported_blocked", actor="agent",
+            task_status="blocked", project_id=task.project_id,
+        )
     exe.finished_at = now_ms()
     agent.last_action = f"blocked on {task.task_key}"
     emit(db, "task.blocked", f"{agent.name} blocked on {task.task_key}: {reason[:200]}",
@@ -1697,6 +1968,16 @@ def _fail_db(task_id: str, agent_id: str, reason: str) -> None:
             task = db.query(Task).filter_by(id=task_id).first()
             agent = db.query(Agent).filter_by(id=agent_id).first()
             settings = get_settings()
+            # Close any execution row this attempt left open, with a reason.
+            for row in db.query(TaskExecution).filter(TaskExecution.task_id == task_id).all():
+                if row.state is not None and is_terminal(row.state):
+                    continue
+                close_orphan(
+                    db, row,
+                    reason_code="execution_error",
+                    actor="orchestrator",
+                    detail={"error": reason[:400]},
+                )
             if task:
                 task.attempt_count = (task.attempt_count or 0) + 1
                 kind = _classify_error(reason)
@@ -1810,7 +2091,8 @@ async def _event_consumer() -> None:
     backoff = 1.0
     while not _stop.is_set():
         oc = _oc
-        if oc is None:
+        if oc is None or (_lease_required and not _lease_held):
+            # A standby process must never answer a permission request.
             await asyncio.sleep(5)
             continue
         try:
@@ -1864,13 +2146,22 @@ def _handle_oc_event(evt: dict[str, Any]) -> None:
     session_id = data.get("sessionID") or evt.get("sessionID")
     ctx = _sessions.get(session_id) if session_id else None
 
-    if etype in ("session.execution.succeeded", "session.execution.failed"):
+    if etype == "permission.asked" and session_id:
+        _handle_permission_event(data, session_id, ctx)
+
+    # ``interrupted`` is the terminal event when a permission is rejected or a
+    # tool fails. Without this branch the task would hang until the prompt
+    # timeout, so it is treated as a failure.
+    if etype in ("session.execution.succeeded", "session.execution.failed",
+                 "session.execution.interrupted"):
         fut = _waiters.get(session_id or "")
         if fut and not fut.done():
             if etype == "session.execution.succeeded":
                 fut.set_result(None)
             else:
-                err = data.get("error") or data.get("message") or "execution failed"
+                err = (data.get("error") or data.get("message")
+                       or ("execution interrupted" if etype.endswith("interrupted")
+                           else "execution failed"))
                 fut.set_exception(RuntimeError(str(err)[:500]))
 
     if not ctx:
@@ -1888,6 +2179,7 @@ def _handle_oc_event(evt: dict[str, Any]) -> None:
                         exe.tokens_out = tokens_out
                     if cost is not None:
                         exe.cost_usd = cost
+                renew_claims(db, session_id)
                 agent = db.query(Agent).filter_by(id=ctx["agent_id"]).first()
                 if agent is not None and etype == "session.tool.called":
                     tool = data.get("tool") or data.get("name") or "tool"
@@ -1895,6 +2187,72 @@ def _handle_oc_event(evt: dict[str, Any]) -> None:
                 db.commit()
     except Exception as e:  # noqa: BLE001
         log.debug("event db update failed: %s", e)
+
+
+async def _reply_permission(session_id: str, request_id: str, reply: str) -> None:
+    """Send one decision. A failed reply never leaves the session hanging.
+
+    The reply is retried once. If it still fails, the session is interrupted so
+    the task fails fast instead of waiting for the 30-minute prompt timeout.
+    """
+    oc = _oc
+    if oc is None:
+        return
+    for attempt in (1, 2):
+        try:
+            await oc.permission_reply(session_id, request_id, reply)
+            return
+        except Exception as exc:  # noqa: BLE001
+            log.warning("permission reply failed for %s (attempt %s): %s",
+                        session_id, attempt, exc)
+            if attempt == 1:
+                await asyncio.sleep(0.5)
+    log.error("permission reply could not be delivered for %s; interrupting session",
+              session_id)
+    try:
+        await oc.interrupt(session_id)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("interrupt after failed permission reply failed: %s", exc)
+
+
+def _handle_permission_event(data: dict[str, Any], session_id: str,
+                             ctx: dict[str, Any] | None) -> None:
+    """Decide one permission request. Default deny. Never trust the agent."""
+    action, resource, request_id = parse_permission_request(data)
+    if not request_id:
+        return
+    if not ctx:
+        _spawn(_reply_permission(session_id, request_id, "reject"))
+        return
+    try:
+        with db_session() as db:
+            agent = db.query(Agent).filter_by(id=ctx["agent_id"]).first()
+            agent_key = agent.agent_key if agent is not None else ""
+            workspace = ctx.get("workspace")
+            grants = ctx.get("grants") or []
+            decision = decide(agent_key, action, resource, grants, workspace)
+            if decision.allowed and action.lower() in ("edit", "write", "patch", "multiedit", "create"):
+                rel = normalise_resource(resource, workspace)
+                if rel is None:
+                    decision = PermissionDecision(
+                        False, "path is outside the project workspace", "path-sandbox")
+                else:
+                    ok, why = claim_path(
+                        db, project_id=ctx["project_id"], task_id=ctx["task_id"],
+                        agent_id=ctx["agent_id"], session_id=session_id, path=rel)
+                    if not ok:
+                        decision = PermissionDecision(False, why, "file-claim")
+            record_decision(db, session_id=session_id, task_id=ctx["task_id"],
+                            agent_key=agent_key, action=action, resource=resource,
+                            decision=decision)
+            renew_claims(db, session_id)
+            db.commit()
+    except Exception as exc:  # noqa: BLE001 - an error must deny, not allow
+        log.warning("permission decision failed for %s: %s", session_id, exc)
+        _spawn(_reply_permission(session_id, request_id, "reject"))
+        return
+    _spawn(_reply_permission(session_id, request_id,
+                            "once" if decision.allowed else "reject"))
 
 
 def _set_action_throttled(db: Session, agent: Agent, action: str) -> None:

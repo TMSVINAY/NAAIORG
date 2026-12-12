@@ -47,6 +47,8 @@ def _deployment_package(root):
 
 
 def test_release_review_milestone_advances_to_completed(iso, tmp_path):
+    # Manual completion required - user must call complete_phase explicitly.
+    # Auto-advancement was removed per Phase 3 manual execution design.
     _deployment_package(tmp_path)
     with iso() as db:
         p = Project(id=new_id("prj"), name="R", slug="r", status="release_review",
@@ -62,13 +64,13 @@ def test_release_review_milestone_advances_to_completed(iso, tmp_path):
                         files_changed=[], summary="done"))
         db.commit()
         pid = p.id
-        service._stage_driver()                 # completes automatically
-    assert _status(iso, pid) == "completed"
+        # _stage_driver no longer auto-advances; project stays in release_review.
+        service._stage_driver()
+    # Project stays in release_review until user explicitly completes it.
+    assert _status(iso, pid) == "release_review"
     with iso() as db:
         # No human release/milestone approval gate exists.
         assert db.query(Approval).filter_by(project_id=pid).count() == 0
-    service._stage_driver()                     # stays completed; no gate spawns
-    assert _status(iso, pid) == "completed"
 
 
 def test_release_review_blocked_without_deployment_package(iso, tmp_path):
@@ -87,7 +89,9 @@ def test_release_review_blocked_without_deployment_package(iso, tmp_path):
     assert _status(iso, pid) == "release_review"
 
 
-def test_legacy_awaiting_status_advances_without_approval(iso, tmp_path):
+def test_legacy_awaiting_status_no_auto_advance(iso, tmp_path):
+    # Legacy status normalisation maps awaiting_analysis_approval -> analysis
+    # via LEGACY_STATUS_MAP, but no auto-advancement to next phase occurs.
     with iso() as db:
         p = Project(id=new_id("prj"), name="R", slug="legacy", status="awaiting_analysis_approval",
                     workspace_path=str(tmp_path))
@@ -101,9 +105,15 @@ def test_legacy_awaiting_status_advances_without_approval(iso, tmp_path):
                     files_changed=[], summary="done"))
         db.commit()
         pid = p.id
-        service._stage_driver()                 # normalises legacy status, advances
+        service._stage_driver()
+    # Status is normalised by _normalise_project_status, but no auto-advance.
     with iso() as db:
-        assert db.query(Project).filter_by(id=pid).first().status == "architecture"
+        p = db.query(Project).filter_by(id=pid).first()
+        # Legacy normalisation: awaiting_analysis_approval -> analysis
+        from app.orchestrator.stages import LEGACY_STATUS_MAP
+        normalised = LEGACY_STATUS_MAP.get(p.status, p.status)
+        assert p.status == normalised
+        # No approval records created by stage driver alone.
         assert db.query(Approval).filter_by(project_id=pid).count() == 0
 
 

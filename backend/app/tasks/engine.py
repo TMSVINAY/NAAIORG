@@ -1,4 +1,9 @@
-"""Dependency-aware task engine with execution locking and retry handling."""
+"""Dependency-aware task engine with durable execution claiming and retries.
+
+Phase 3 M1: an execution row is created and committed before any OpenCode
+session exists, and every lifecycle change goes through
+``orchestrator.lifecycle.transition`` (compare-and-set + history row).
+"""
 
 from __future__ import annotations
 
@@ -8,6 +13,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..models import Task, TaskDependency, TaskExecution, now_ms
+from ..orchestrator.lifecycle import (
+    is_terminal,
+    occupying_execution,
+    record_transition,
+    transition,
+)
 
 
 def create_task(db: Session, *, project_id: str, task_key: str, title: str,
@@ -52,33 +63,84 @@ def ready_tasks(db: Session, project_id: str) -> list[Task]:
     return out
 
 
-def claim_execution(db: Session, task: Task, agent_id: Optional[str], session_id: Optional[str]) -> TaskExecution:
-    # Fail if a running execution already exists for this task.
-    existing = db.query(TaskExecution).filter_by(task_id=task.id, status="running").first()
-    if existing:
-        raise RuntimeError(f"task {task.task_key} already running (execution {existing.id})")
+def claim_execution(
+    db: Session,
+    task: Task,
+    agent_id: Optional[str],
+    session_id: Optional[str],
+    *,
+    instance_id: Optional[str] = None,
+) -> TaskExecution:
+    """Create the durable execution row for one attempt.
+
+    The row is committed before the caller creates an OpenCode session, so a
+    crash cannot leave an untracked session. The partial unique index
+    ``uq_active_exec`` is the database-level duplicate guard.
+    """
+    existing = occupying_execution(db, task.id)
+    if existing is not None:
+        raise RuntimeError(
+            f"task {task.task_key} already has an active execution ({existing.id})"
+        )
+
     task.status = "in_progress"
     task.attempt_count = (task.attempt_count or 0) + 1
     task.started_at = task.started_at or now_ms()
     task.next_attempt_at = None
-    exe = TaskExecution(task_id=task.id, agent_id=agent_id, session_id=session_id,
-                        status="running", attempt=task.attempt_count)
+    exe = TaskExecution(
+        task_id=task.id,
+        agent_id=agent_id,
+        session_id=session_id,
+        status="running",              # legacy, kept in parallel
+        state="pending",
+        state_changed_at=now_ms(),
+        instance_id=instance_id,
+        ownership_epoch=1 if instance_id else 0,
+        attempt=task.attempt_count,
+        locked_at=now_ms(),
+    )
     db.add(exe)
     try:
         db.commit()
     except IntegrityError:
         db.rollback()
-        raise RuntimeError(f"task {task.task_key} already running (duplicate execution rejected)") from None
+        raise RuntimeError(
+            f"task {task.task_key} already has an active execution "
+            "(duplicate execution rejected)"
+        ) from None
     db.refresh(exe)
+
+    record_transition(
+        db, exe, None, "pending",
+        reason_code="claimed", actor="scheduler",
+        detail={"agent_id": agent_id, "instance_id": instance_id},
+        project_id=task.project_id,
+    )
+    transition(
+        db, exe, "dispatching",
+        reason_code="dispatch_started", actor="scheduler",
+        detail={"attempt": exe.attempt, "instance_id": instance_id},
+        project_id=task.project_id,
+    )
     return exe
 
 
 def complete_execution(db: Session, execution: TaskExecution, summary: str = "") -> None:
-    execution.status = "succeeded"
-    execution.result_summary = summary
     from datetime import datetime, timezone
+
+    if is_terminal(execution.state):
+        return
+    execution.result_summary = summary
     execution.finished_at = int(datetime.now(timezone.utc).timestamp() * 1000)
     task = db.query(Task).filter_by(id=execution.task_id).first()
+    transition(
+        db, execution, "completed",
+        reason_code="execution_succeeded", actor="agent",
+        detail={"summary": (summary or "")[:400]},
+        task_status=None,
+        project_id=task.project_id if task is not None else None,
+        commit=False,
+    )
     if task:
         task.status = "completed"
         task.summary = summary
@@ -95,12 +157,23 @@ def complete_execution(db: Session, execution: TaskExecution, summary: str = "")
     db.commit()
 
 
-def fail_execution(db: Session, execution: TaskExecution, error: str, retry: bool = True) -> None:
-    execution.status = "failed"
-    execution.error = error
+def fail_execution(db: Session, execution: TaskExecution, error: str, retry: bool = True,
+                   reason_code: str = "execution_failed") -> None:
     from datetime import datetime, timezone
+
+    if is_terminal(execution.state):
+        return
+    execution.error = error
     execution.finished_at = int(datetime.now(timezone.utc).timestamp() * 1000)
     task = db.query(Task).filter_by(id=execution.task_id).first()
+    transition(
+        db, execution, "failed",
+        reason_code=reason_code, actor="agent",
+        detail={"error": (error or "")[:400]},
+        task_status=None,
+        project_id=task.project_id if task is not None else None,
+        commit=False,
+    )
     if task:
         if retry and (task.attempt_count or 0) < (task.max_attempts or 3):
             task.status = "backlog"

@@ -6,7 +6,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..models import Agent, Department, Setting, new_id, now_ms
-from .catalog import AGENTS, DEPARTMENTS, MODEL_TIERS, permission_rules
+from .catalog import (
+    ACTIVE_AGENT_KEYS,
+    AGENTS,
+    DEPARTMENTS,
+    MODEL_TIERS,
+    permission_rules,
+)
 
 DEFAULT_SETTINGS: dict[str, dict] = {
     "model_tiers": {
@@ -51,7 +57,7 @@ DEFAULT_SETTINGS: dict[str, dict] = {
         # CTO is the highest authority; the AI Approval Manager is Deputy CTO.
         "value": {
             "cto_available": True,
-            "deputy_cto_agent_key": "approval-manager",
+            "deputy_cto_agent_key": "decision-manager",
             "fallback_decision_level": "deputy_fallback",
             "restricted_to_in_scope": True,
             "human_reserved_operations": ["emergency_stop", "backup_restore"],
@@ -66,8 +72,8 @@ def _upgrade_autonomy_settings(db: Session) -> None:
     governance = db.get(Setting, "governance")
     if governance is not None:
         value = dict(governance.value or {})
-        if value.get("deputy_cto_agent_key") in (None, "chief-ai-officer"):
-            value["deputy_cto_agent_key"] = "approval-manager"
+        if value.get("deputy_cto_agent_key") in (None, "chief-ai-officer", "approval-manager"):
+            value["deputy_cto_agent_key"] = "decision-manager"
         value.setdefault("cto_available", True)
         value.setdefault("fallback_decision_level", "deputy_fallback")
         value.setdefault("restricted_to_in_scope", True)
@@ -158,11 +164,23 @@ def seed_organization(db: Session) -> dict:
         db.flush()
         agent_rows[agent.key] = row
 
+    # Retire agents that are no longer in the catalogue. Their rows stay so old
+    # tasks, sessions and reports still resolve to a name.
+    retired = 0
+    for row in db.execute(select(Agent)).scalars().all():
+        if row.agent_key not in ACTIVE_AGENT_KEYS and row.status != "retired":
+            row.status = "retired"
+            row.current_task_id = None
+            row.current_project_id = None
+            row.next_action = "Retired by organisation compaction; history is retained."
+            retired += 1
+    db.flush()
+
     for agent in AGENTS:
         row = agent_rows[agent.key]
         manager = agent_rows.get(agent.reports_to) if agent.reports_to else None
         row.reporting_manager_agent_id = manager.id if manager else None
-        if row.status not in ("working", "blocked", "error"):
+        if row.status not in ("working", "blocked", "error", "retired"):
             row.status = "idle"
         if not row.last_action:
             row.last_action = "Registered in the organization; awaiting first assignment."
@@ -186,21 +204,10 @@ def seed_organization(db: Session) -> dict:
         "product": "product-manager",
         "architecture": "solution-architect",
         "engineering": "engineering-manager",
-        "qa": "qa-manager",
-        "security": "security-manager",
-        "devops": "devops-manager",
-        "documentation": "documentation-manager",
-        "release": "release-manager",
-        "rd": "head-of-rd",
-        "finance": "cfo",
-        "hr": "chro",
-        "marketing": "cmo",
-        "sales": "cso",
-        "customer_support": "head-of-customer-support",
-        "data_analytics": "head-of-data-analytics",
-        "legal": "general-counsel",
-        "strategy": "chief-of-staff",
-        "innovation": "head-of-innovation",
+        "qa": "qa-engineer",
+        "security": "security-engineer",
+        "devops": "devops-engineer",
+        "delivery": "release-manager",
     }
     for dept_key, agent_key in manager_by_dept.items():
         dept = db.get(Department, dept_ids[dept_key])
@@ -212,6 +219,7 @@ def seed_organization(db: Session) -> dict:
         "departments_created": created_departments,
         "agents_created": created_agents,
         "agents_updated": updated_agents,
+        "agents_retired": retired,
         "departments_total": len(DEPARTMENTS),
         "agents_total": len(AGENTS),
     }

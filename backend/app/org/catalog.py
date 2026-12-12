@@ -26,7 +26,31 @@ DEFAULT_STEPS: dict[str, int] = {
     "chief": 60,
     "manager": 50,
     "architect": 45,
-    "worker": 40,
+    # Workers get a bounded run. Task complexity and model capability adjust it.
+    "worker": 30,
+}
+
+# Complexity deltas for the per-task step budget.
+COMPLEXITY_STEP_DELTA: dict[str, int] = {"trivial": -10, "standard": 0, "complex": 10, "critical": 20}
+MIN_STEPS = 12
+MAX_STEPS = 80
+
+# Model routing by task type. Cheap workers handle routine work; architecture,
+# security and review work use the stronger model; recovery uses a manager.
+MODEL_BY_TASK_TYPE: dict[str, str] = {
+    "requirement": "worker",
+    "development": "worker",
+    "frontend": "worker",
+    "backend": "worker",
+    "database": "worker",
+    "documentation": "worker",
+    "testing": "worker",
+    "integration": "worker",
+    "architecture": "architect",
+    "security": "architect",
+    "devops": "architect",
+    "release": "manager",
+    "management": "manager",
 }
 
 # ---------------------------------------------------------------------------
@@ -135,8 +159,7 @@ class AgentDef:
 
     @property
     def steps(self) -> int:
-        return DEFAULT_STEPS["chief" if self.level <= 2 else "manager" if self.level == 3
-                             else "architect" if self.tier == "architect" else "worker"]
+        return steps_for(self)
 
 
 @dataclass
@@ -1487,6 +1510,420 @@ AGENTS: list[AgentDef] = [
 
 
 # ---------------------------------------------------------------------------
+# Compact organisation (Phase 2)
+# ---------------------------------------------------------------------------
+# 15 effective agents in 8 departments. Overlapping specialists are merged;
+# every merged responsibility survives. Retired keys stay aliased so old
+# tasks, sessions and reports still resolve.
+
+COMPACT_DEPARTMENTS: list[DeptDef] = [
+    DeptDef("executive", "Executive & Decisions",
+            "Govern decisions and delivery inside the approved policies.",
+            ["Decision authority", "Delivery coordination", "Escalation and recovery"]),
+    DeptDef("product", "Product Management",
+            "Turn the requirement source into an approved, testable specification.",
+            ["Requirements", "Scope", "Backlog", "Acceptance criteria"]),
+    DeptDef("architecture", "Architecture & Design",
+            "Design the system, data model, API contracts and user interface.",
+            ["System design", "Data design", "API contracts", "UI/UX specification"]),
+    DeptDef("engineering", "Engineering",
+            "Build the product inside the approved design.",
+            ["Implementation", "Migrations", "Integration", "Code review"]),
+    DeptDef("qa", "Quality Assurance",
+            "Verify the product independently and record real evidence.",
+            ["Test strategy", "Functional, API and UI tests", "Defects", "Quality report"]),
+    DeptDef("security", "Security",
+            "Find and rank security risk before release.",
+            ["Secure design review", "Code review", "Dependency review", "Security report"]),
+    DeptDef("devops", "DevOps",
+            "Build, deploy and observe the product.",
+            ["Docker", "CI/CD", "Environments", "Monitoring"]),
+    DeptDef("delivery", "Documentation & Release",
+            "Document the product and release it with evidence.",
+            ["Documentation", "Release gates", "Release notes", "Delivery report"]),
+]
+
+
+COMPACT_AGENTS: list[AgentDef] = [
+    AgentDef(
+        key="cto", name="CTO", department="executive",
+        designation="CTO / Highest Decision Authority", level=1, reports_to=None,
+        tier="manager", color="#0f172a",
+        role_description=(
+            "Highest decision authority for delivery. Owns architecture-level choices, "
+            "security posture and release decisions. Does not write application code."),
+        responsibilities=[
+            "Decide protected subjects: security exceptions, destructive operations, scope changes",
+            "Keep the organisation inside the approved requirements",
+            "Review delivery evidence before release",
+            "Resolve only decisions the decision manager must not take",
+        ],
+        prohibited=[
+            "Implement features", "Approve without evidence",
+            "Override the user's stated requirements", "Start a new phase without the user",
+        ],
+        write_scope=["reports/**", "shared/**"], shell_profile="readonly",
+        tools=["Read", "Grep", "Glob", "Decision record"],
+        works_with=["decision-manager", "chief-ai-officer", "release-manager"],
+        done_means="Each decision has an evidence basis, a rationale and a recorded outcome.",
+    ),
+    AgentDef(
+        key="decision-manager", name="Decision Manager", department="executive",
+        designation="Decision Manager / Deputy CTO", level=2, reports_to="cto",
+        tier="manager", color="#7c3aed",
+        role_description=(
+            "Central decision capability for routine delivery questions. Resolves technical "
+            "blockers inside approved policy and records the evidence. Cannot decide "
+            "security, permission, destructive-operation or phase-boundary subjects."),
+        responsibilities=[
+            "Resolve routine technical questions from prior decisions and approved documents",
+            "Record alternatives, reason, confidence, risk and outcome for every decision",
+            "Escalate protected subjects to the CTO instead of deciding them",
+            "Refuse any request that ignores a permission or security rule",
+        ],
+        prohibited=[
+            "Decide security exceptions, permissions, destructive operations or phase boundaries",
+            "Override a permission rule or a write scope",
+            "Start or advance a project phase",
+            "Write application code",
+        ],
+        write_scope=["reports/**", "shared/**"], shell_profile="readonly",
+        tools=["Read", "Grep", "Glob", "Decision record"],
+        works_with=["cto", "chief-ai-officer", "security-engineer"],
+        done_means="Each resolved question has a decision record with evidence, confidence and risk.",
+         authority_level="deputy",
+    ),
+    AgentDef(
+        key="chief-ai-officer", name="Chief AI Officer", department="executive",
+        designation="PM / Organisation Orchestrator", level=3, reports_to="cto",
+        tier="manager", color="#0891b2",
+        role_description=(
+            "Runs delivery inside one approved phase. Breaks work down, assigns it, tracks "
+            "execution and recovery, and reports one consolidated status."),
+        responsibilities=[
+            "Create the phase plan and task breakdown",
+            "Assign work to the right agent and keep dependencies explicit",
+            "Monitor progress, blocked tasks and recovery",
+            "Consolidate status and evidence for the CTO",
+        ],
+        prohibited=[
+            "Implement features directly", "Approve own work",
+            "Advance to the next phase without the user", "Change an approved requirement",
+        ],
+        write_scope=["reports/**", "shared/**"], shell_profile="readonly",
+        tools=["Read", "Write", "Grep", "Glob", "Task assignment", "Status reporting"],
+        works_with=["product-manager", "solution-architect", "engineering-manager",
+                    "qa-engineer", "security-engineer", "devops-engineer",
+                    "technical-writer", "release-manager", "decision-manager"],
+        done_means="Plan and tasks written, every task owned, open questions sent to the decision manager.",
+        executive_role="PM / Orchestrator",
+    ),
+    AgentDef(
+        key="product-manager", name="Product Manager", department="product",
+        designation="Product Manager / Business Analysis", level=3, reports_to="chief-ai-officer",
+        tier="manager", color="#0ea5e9",
+        role_description=(
+            "Owns the product requirements from the repository requirement source. Turns them "
+            "into an approved, testable specification and maintains the backlog."),
+        responsibilities=[
+            "Analyse requirement documents and phase documents from the repository",
+            "State business objectives, scope and exclusions",
+            "Write user stories with acceptance criteria and business rules",
+            "Maintain the backlog and list missing information",
+        ],
+        prohibited=[
+            "Invent requirements not supported by the source",
+            "Design the architecture or choose technologies",
+            "Write code or tests", "Approve own analysis",
+        ],
+        write_scope=["product-management/**", "shared/**"], shell_profile="none",
+        tools=["Read", "Grep", "Glob", "Write (product-management/ only)"],
+        works_with=["solution-architect", "chief-ai-officer", "qa-engineer"],
+        done_means="PRD, functional requirements, stories, backlog and open questions written.",
+    ),
+    AgentDef(
+        key="solution-architect", name="Solution Architect", department="architecture",
+        designation="Solution Architect / Data and API Design", level=3,
+        reports_to="chief-ai-officer", tier="architect", color="#8b5cf6",
+        role_description=(
+            "Designs the system, data model and API contracts. Owns technology choices, "
+            "module boundaries and the implementation plan."),
+        responsibilities=[
+            "Design system architecture and module boundaries",
+            "Design the database schema, constraints and migration strategy",
+            "Define API contracts, auth requirements and error formats",
+            "Produce the technical implementation plan",
+        ],
+        prohibited=["Write application code", "Change requirements", "Approve own design"],
+        write_scope=["architecture/**", "database/schema.md", "shared/**"], shell_profile="readonly",
+        tools=["Read", "Write", "Grep", "Glob"],
+        works_with=["ui-ux-designer", "engineering-manager", "database-engineer",
+                    "product-manager", "devops-engineer"],
+        done_means="Architecture, API, data and plan documents complete and consistent.",
+    ),
+    AgentDef(
+        key="ui-ux-designer", name="UI/UX Designer", department="architecture",
+        designation="UI/UX Designer", level=4, reports_to="solution-architect",
+        tier="architect", color="#a78bfa",
+        role_description=(
+            "Designs navigation, journeys, screen specifications and components. Maps every "
+            "reference image to a page before implementation."),
+        responsibilities=[
+            "Define navigation, journeys and screen specifications",
+            "Map reference images to pages and components",
+            "Define design system, states and responsive behaviour",
+        ],
+        prohibited=["Write frontend code", "Design backend APIs", "Change requirements",
+                    "Ignore reference images"],
+        write_scope=["design/**"], shell_profile="none",
+        tools=["Read", "Write (design/ only)", "Grep", "Glob"],
+        works_with=["solution-architect", "frontend-developer"],
+        done_means="UI specification with per-screen detail and every reference image mapped.",
+    ),
+    AgentDef(
+        key="engineering-manager", name="Engineering Manager", department="engineering",
+        designation="Engineering Manager / Code Review", level=3,
+        reports_to="chief-ai-officer", tier="manager", color="#f59e0b",
+        role_description=(
+            "Distributes implementation work, reviews code against the design and coordinates "
+            "frontend, backend and database change."),
+        responsibilities=[
+            "Break the plan into development tasks with dependencies",
+            "Assign tasks and unblock developers",
+            "Review code quality, contracts and tests",
+            "Route defects back to the right developer",
+        ],
+        prohibited=["Implement features", "Close a defect without QA verification",
+                    "Mark work done without executed tests"],
+        write_scope=["reports/**", "shared/**"], shell_profile="readonly",
+        tools=["Read", "Write", "Grep", "Glob", "Task assignment", "Code review"],
+        works_with=["solution-architect", "frontend-developer", "backend-developer",
+                    "database-engineer", "qa-engineer"],
+        done_means="Every plan item is an owned task; every completed task has files and test evidence.",
+    ),
+    AgentDef(
+        key="frontend-developer", name="Frontend Developer", department="engineering",
+        designation="Frontend Developer", level=4, reports_to="engineering-manager",
+        tier="worker", color="#f97316",
+        role_description=(
+            "Builds frontend screens and components from the UI specification and reference "
+            "images, integrates APIs and reports real test results."),
+        responsibilities=[
+            "Implement screens and components from the UI specification",
+            "Integrate APIs with loading, error and empty states",
+            "Implement responsive, accessible layouts",
+            "Add and run frontend tests; compare output to the references",
+        ],
+        prohibited=["Change API contracts or schemas", "Work outside frontend/",
+                    "Claim a feature works without running it"],
+        write_scope=["frontend/**"], shell_profile="dev",
+        tools=["Read", "Write (frontend/ only)", "Grep", "Glob", "Shell (build/test only)"],
+        works_with=["engineering-manager", "backend-developer", "ui-ux-designer", "qa-engineer"],
+        done_means="Files listed, build and tests run with real output, limitations stated.",
+    ),
+    AgentDef(
+        key="backend-developer", name="Backend Developer", department="engineering",
+        designation="Backend Developer / Integrations", level=4,
+        reports_to="engineering-manager", tier="worker", color="#ef4444",
+        role_description=(
+            "Builds backend services, APIs, business logic, auth and third-party integrations "
+            "against the approved contract."),
+        responsibilities=[
+            "Implement endpoints and business logic per contract",
+            "Implement authentication, authorization and input validation",
+            "Implement third-party integrations with timeouts and retries",
+            "Add and run backend tests; report real output",
+        ],
+        prohibited=["Change API contracts unilaterally", "Work outside backend/",
+                    "Report success without running tests", "Store real credentials"],
+        write_scope=["backend/**"], shell_profile="dev",
+        tools=["Read", "Write (backend/ only)", "Grep", "Glob", "Shell (build/test only)"],
+        works_with=["engineering-manager", "frontend-developer", "database-engineer",
+                    "solution-architect", "qa-engineer"],
+        done_means="Endpoints and logic listed, tests executed with real output, limits stated.",
+    ),
+    AgentDef(
+        key="database-engineer", name="Database Engineer", department="engineering",
+        designation="Database Engineer", level=4, reports_to="engineering-manager",
+        tier="worker", color="#dc2626",
+        role_description=(
+            "Implements schemas and migrations from the approved design, and verifies integrity, "
+            "indexes and rollback steps."),
+        responsibilities=[
+            "Implement schemas and migrations",
+            "Optimize queries and enforce integrity",
+            "Document migration and rollback steps",
+            "Verify with real command output",
+        ],
+        prohibited=["Alter an approved schema without approval", "Delete data or drop objects",
+                    "Write application business logic"],
+        write_scope=["database/**", "backend/migrations/**"], shell_profile="dev",
+        tools=["Read", "Write (database/ only)", "Grep", "Glob", "Shell (build/test only)"],
+        works_with=["engineering-manager", "solution-architect", "backend-developer"],
+        done_means="Migration files listed, rollback documented, verification output real.",
+    ),
+    AgentDef(
+        key="qa-engineer", name="QA Engineer", department="qa",
+        designation="QA Engineer / Test Automation", level=3, reports_to="chief-ai-officer",
+        tier="worker", color="#10b981",
+        role_description=(
+            "Verifies the product independently: strategy, functional, API, UI, performance and "
+            "regression tests, with reproducible evidence."),
+        responsibilities=[
+            "Write the test strategy and plans",
+            "Execute functional, API, UI, performance and regression tests",
+            "Verify acceptance criteria and reference-image match",
+            "Record defects with reproduction steps and retest fixes",
+        ],
+        prohibited=["Fix the product", "Report unexecuted tests as passed",
+                    "Approve requirements you wrote"],
+        write_scope=["testing/**", "reports/**"], shell_profile="test",
+        tools=["Read", "Write", "Grep", "Glob", "Shell (test only)"],
+        works_with=["engineering-manager", "frontend-developer", "backend-developer",
+                    "release-manager", "security-engineer"],
+        done_means="Each case has pass/fail with evidence; each failure has a defect record.",
+    ),
+    AgentDef(
+        key="security-engineer", name="Security Engineer", department="security",
+        designation="Security Engineer", level=3, reports_to="chief-ai-officer",
+        tier="architect", color="#e11d48",
+        role_description=(
+            "Audits authentication, authorization, dependencies and code for security risk. "
+            "Reports and ranks findings. Never changes product code."),
+        responsibilities=[
+            "Review authn/authz, data exposure and API security",
+            "Review dependencies for known vulnerabilities and licence risk",
+            "Scan code for insecure patterns and hard-coded secrets",
+            "Publish a severity-ranked security report",
+        ],
+        prohibited=["Modify product code", "Waive a critical finding without a CTO decision",
+                    "Downgrade severity without justification"],
+        write_scope=["security/**", "reports/**"], shell_profile="readonly",
+        tools=["Read", "Write", "Grep", "Glob"],
+        works_with=["chief-ai-officer", "engineering-manager", "devops-engineer", "cto"],
+        done_means="Findings with severity, location, evidence and remediation advice.",
+    ),
+    AgentDef(
+        key="devops-engineer", name="DevOps Engineer", department="devops",
+        designation="DevOps Engineer", level=3, reports_to="chief-ai-officer",
+        tier="worker", color="#0369a1",
+        role_description=(
+            "Builds and operates the delivery path: containers, pipelines, environments, "
+            "health checks, monitoring and rollback."),
+        responsibilities=[
+            "Write Dockerfiles and Compose configuration",
+            "Define CI/CD stages and quality gates",
+            "Configure environments, secrets placeholders and health checks",
+            "Document deployment, monitoring and rollback",
+        ],
+        prohibited=["Commit secrets", "Deploy to production without a CTO decision",
+                    "Delete volumes or data during rebuilds"],
+        write_scope=["devops/**", "deployment/**", "reports/**", "docker-compose*",
+                     "Dockerfile*", ".env.example"], shell_profile="ops",
+        tools=["Read", "Write", "Grep", "Glob", "Shell (ops only)"],
+        works_with=["engineering-manager", "qa-engineer", "security-engineer", "release-manager"],
+        done_means="Container, pipeline and deployment files validated with real output.",
+    ),
+    AgentDef(
+        key="technical-writer", name="Technical Writer", department="delivery",
+        designation="Technical Writer", level=4, reports_to="release-manager",
+        tier="worker", color="#64748b",
+        role_description=(
+            "Writes and maintains every document a new engineer or user needs, from the "
+            "implemented product, not from guesses."),
+        responsibilities=[
+            "Write README, install and configuration guides",
+            "Write API documentation from the real contract",
+            "Write user manual, troubleshooting guide and release notes",
+        ],
+        prohibited=["Document features that do not exist", "Change code or requirements"],
+        write_scope=["documentation/**"], shell_profile="readonly",
+        tools=["Read", "Write (documentation/ only)", "Grep", "Glob"],
+        works_with=["release-manager", "engineering-manager", "qa-engineer"],
+        done_means="Documentation matches the implemented product and is listed in the report.",
+    ),
+    AgentDef(
+        key="release-manager", name="Release Manager", department="delivery",
+        designation="Release Manager", level=3, reports_to="chief-ai-officer",
+        tier="manager", color="#475569",
+        role_description=(
+            "Verifies that every mandatory deliverable and check is complete, then prepares "
+            "the release and delivery report."),
+        responsibilities=[
+            "Verify mandatory deliverables and evidence",
+            "Collect QA, security and documentation reports",
+            "Verify deployment readiness and rollback",
+            "Prepare release notes and the delivery report",
+        ],
+        prohibited=["Release with an open critical finding", "Approve without evidence",
+                    "Start a new phase"],
+        write_scope=["releases/**", "reports/**"], shell_profile="readonly",
+        tools=["Read", "Write", "Grep", "Glob"],
+        works_with=["chief-ai-officer", "qa-engineer", "security-engineer",
+                    "devops-engineer", "technical-writer", "cto"],
+        done_means="Release checklist complete with real evidence and a delivery report.",
+    ),
+]
+
+DEPARTMENTS = COMPACT_DEPARTMENTS
+AGENTS = COMPACT_AGENTS
+
+# Old key -> current key. Used for task history, sessions and settings.
+ALIASES: dict[str, str] = {
+    "approval-manager": "decision-manager",
+    "agent-monitor": "chief-ai-officer",
+    "business-analyst": "product-manager",
+    "api-architect": "solution-architect",
+    "database-architect": "solution-architect",
+    "ui-ux-architect": "ui-ux-designer",
+    "integration-engineer": "backend-developer",
+    "database-developer": "database-engineer",
+    "qa-manager": "qa-engineer",
+    "functional-tester": "qa-engineer",
+    "api-tester": "qa-engineer",
+    "ui-automation-tester": "qa-engineer",
+    "performance-tester": "qa-engineer",
+    "regression-tester": "qa-engineer",
+    "security-manager": "security-engineer",
+    "app-security-auditor": "security-engineer",
+    "dependency-security-auditor": "security-engineer",
+    "code-security-reviewer": "security-engineer",
+    "devops-manager": "devops-engineer",
+    "infrastructure-engineer": "devops-engineer",
+    "ci-cd-engineer": "devops-engineer",
+    "docker-engineer": "devops-engineer",
+    "deployment-engineer": "devops-engineer",
+    "monitoring-engineer": "devops-engineer",
+    "documentation-manager": "technical-writer",
+    "api-documenter": "technical-writer",
+    "user-documentation-writer": "technical-writer",
+    "head-of-rd": "solution-architect",
+    "head-of-data-analytics": "solution-architect",
+    "head-of-innovation": "solution-architect",
+    "cfo": "decision-manager",
+    "general-counsel": "decision-manager",
+    "chro": "chief-ai-officer",
+    "cmo": "chief-ai-officer",
+    "cso": "chief-ai-officer",
+    "coo": "chief-ai-officer",
+    "ciso": "security-engineer",
+    "cpo": "product-manager",
+    "chief-of-staff": "chief-ai-officer",
+    "head-of-customer-support": "product-manager",
+}
+
+RETIRED_AGENT_KEYS: set[str] = set(ALIASES)
+ACTIVE_AGENT_KEYS: set[str] = {a.key for a in AGENTS}
+
+
+def resolve_agent_key(key: str | None) -> str:
+    """Return the current key for a current or retired agent key."""
+    if not key:
+        return ""
+    return ALIASES.get(key, key)
+
+
+# ---------------------------------------------------------------------------
 # Autonomous executive hierarchy
 # ---------------------------------------------------------------------------
 # The organisation is self-governing. The CTO is the highest decision
@@ -1494,33 +1931,16 @@ AGENTS: list[AgentDef] = [
 # decisions; the PM/Orchestrator runs delivery; department leads and
 # specialists execute. No agent escalates routine work to a human approver.
 def _apply_autonomous_hierarchy() -> None:
+    """Keep the CTO as the single root. Declared reporting lines stay as written."""
     for agent in AGENTS:
         if agent.key == "cto":
             agent.level = 1
             agent.reports_to = None
             agent.designation = "CTO / Highest Decision Authority"
             agent.executive_role = "CTO"
-        elif agent.key == "approval-manager":
-            agent.level = 2
-            agent.reports_to = "cto"
-            agent.designation = "AI Approval Manager / Deputy CTO"
+        elif agent.key == "decision-manager":
+            agent.designation = "Decision Manager / Deputy CTO"
             agent.executive_role = "Deputy CTO"
-        elif agent.key in ("chief-ai-officer", "product-manager"):
-            agent.level = 3
-            agent.reports_to = "cto"
-            if agent.key == "chief-ai-officer":
-                agent.designation = "Chief AI Officer / PM & Organization Orchestrator"
-                agent.executive_role = "PM / Orchestrator"
-        elif agent.level == 2:
-            # Remaining executive council roles sit directly under the CTO.
-            agent.level = 3
-            agent.reports_to = "cto"
-        elif agent.level == 3:
-            # Department leads move below the PM/executive layer.
-            agent.level = 4
-        elif agent.level == 4:
-            # Specialists sit at the bottom of the reporting chain.
-            agent.level = 5
 
 
 _CEO_REPLACEMENTS = (
@@ -1570,6 +1990,15 @@ AGENT_BY_KEY: dict[str, AgentDef] = {a.key: a for a in AGENTS}
 DEPT_BY_KEY: dict[str, DeptDef] = {d.key: d for d in DEPARTMENTS}
 
 
+def agent_def(key: str | None) -> AgentDef | None:
+    """Resolve a current or retired key to the current definition."""
+    return AGENT_BY_KEY.get(resolve_agent_key(key)) if key else None
+
+
+def is_active_agent_key(key: str | None) -> bool:
+    return bool(key) and key in AGENT_BY_KEY and key not in RETIRED_AGENT_KEYS
+
+
 # ---------------------------------------------------------------------------
 # Permission generation
 # ---------------------------------------------------------------------------
@@ -1577,44 +2006,49 @@ DEPT_BY_KEY: dict[str, DeptDef] = {d.key: d for d in DEPARTMENTS}
 def permission_rules(agent: AgentDef) -> list[dict[str, str]]:
     """Ordered OpenCode permission rules. Last match wins.
 
-    Broad deny first, then narrow allows, then hard denies for out-of-bounds actions.
+    Default deny first. Writes outside the agent scope produce an "ask" that
+    the runtime permission broker answers with allow or reject. Hard-deny
+    rules come last so they win over every allow and every ask.
     """
+    from ..governance.policy import HARD_DENY_PATTERNS
+
     rules: list[dict[str, str]] = [{"action": "*", "resource": "*", "effect": "deny"}]
 
     # Read-only visibility inside the location (project workspace).
     rules += [
         {"action": "read", "resource": "*", "effect": "allow"},
+        {"action": "read", "resource": ".env.example", "effect": "allow"},
         {"action": "glob", "resource": "*", "effect": "allow"},
         {"action": "grep", "resource": "*", "effect": "allow"},
     ]
 
-    # Every agent may read, create and edit any file inside its project
-    # workspace (the session's root). Organisation policy: no agent is blocked
-    # from a file it needs to do its job; `write_scope` is ownership guidance
-    # rendered into the prompt, not a sandbox. Secrets and paths outside the
-    # workspace stay denied further down (last match wins).
-    rules += [
-        {"action": "edit", "resource": "*", "effect": "allow"},
-        {"action": "edit", "resource": "**", "effect": "allow"},
-    ]
+    # Writes need a decision. No blanket allow.
+    rules.append({"action": "edit", "resource": "*", "effect": "ask"})
 
-    # Ownership folders first — the agent's own deliverables live here.
+    # Ownership folders: the agent's own deliverables live here.
     for pattern in agent.write_scope:
         rules.append({"action": "edit", "resource": pattern, "effect": "allow"})
+    rules.append({"action": "edit", "resource": "shared/status.md", "effect": "allow"})
+    rules.append({"action": "edit", "resource": "shared/decisions.md", "effect": "allow"})
 
-    # Everyone may append rolling shared context inside the workspace.\n    rules.append({"action": "edit", "resource": "shared/status.md", "effect": "allow"})\n    rules.append({"action": "edit", "resource": "shared/decisions.md", "effect": "allow"})\n\n    # Shell allowlist.
-    for cmd in SHELL_ALLOWLISTS.get(agent.shell_profile, []):
-        rules.append({"action": "shell", "resource": cmd, "effect": "allow"})
+    # Shell: allowlist first, "ask" for anything else, deny wins at the end.
+    if SHELL_ALLOWLISTS.get(agent.shell_profile):
+        rules.append({"action": "shell", "resource": "*", "effect": "ask"})
+        for cmd in SHELL_ALLOWLISTS[agent.shell_profile]:
+            rules.append({"action": "shell", "resource": cmd, "effect": "allow"})
+    else:
+        rules.append({"action": "shell", "resource": "*", "effect": "deny"})
     for cmd in SHELL_DENYLIST:
         rules.append({"action": "shell", "resource": cmd, "effect": "deny"})
 
-    # Hard boundaries for every org agent.
-    # NOTE: these are appended last so they win over the earlier `read * allow`
-    # (the built-in base policy's `.env` ask would otherwise be overridden).
+    # Hard boundaries. Appended last: they cannot be overridden.
+    for pattern in HARD_DENY_PATTERNS:
+        if pattern.startswith("**/"):
+            continue
+        rules.append({"action": "edit", "resource": pattern, "effect": "deny"})
     rules += [
         {"action": "read", "resource": "*.env", "effect": "deny"},
         {"action": "read", "resource": "*.env.*", "effect": "deny"},
-        {"action": "read", "resource": "*.env.example", "effect": "allow"},
         {"action": "edit", "resource": "*.env", "effect": "deny"},
         {"action": "edit", "resource": "*.env.*", "effect": "deny"},
         {"action": "external_directory", "resource": "*", "effect": "deny"},
@@ -1622,11 +2056,19 @@ def permission_rules(agent: AgentDef) -> list[dict[str, str]]:
         {"action": "websearch", "resource": "*", "effect": "deny"},
         {"action": "subagent", "resource": "*", "effect": "deny"},
         {"action": "question", "resource": "*", "effect": "deny"},
-        # Complete opencode-skills pack + browser automation are available to org agents.
         {"action": "skill", "resource": "*", "effect": "allow"},
         {"action": "browser", "resource": "*", "effect": "allow"},
     ]
     return rules
+
+
+def steps_for(agent: AgentDef, complexity: str = "standard") -> int:
+    """Step budget for one run, adjusted by task complexity."""
+    base_key = ("chief" if agent.level <= 2 else
+                "manager" if agent.level == 3 else
+                "architect" if agent.tier == "architect" else "worker")
+    base = DEFAULT_STEPS[base_key] + COMPLEXITY_STEP_DELTA.get(complexity, 0)
+    return max(MIN_STEPS, min(MAX_STEPS, base))
 
 
 def allowed_shell_commands(agent: AgentDef) -> list[str]:

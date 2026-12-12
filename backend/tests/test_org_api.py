@@ -24,27 +24,25 @@ def test_meta_never_exposes_secrets(client):
 
 def test_dashboard_shape(client):
     body = client.get("/api/org/dashboard").json()
-    assert body["departments"] == 19
-    assert body["agents"] == 49
+    assert body["departments"] == 8
+    assert body["agents"] == 15
     for key in (
         "active_agents", "idle_agents", "blocked_agents", "error_agents",
         "tasks_completed", "tasks_pending", "tasks_failed", "active_projects",
         "overall_progress_pct",
     ):
         assert key in body, f"dashboard missing {key}"
-    assert body["idle_agents"] == 49  # nothing running yet
+    assert body["idle_agents"] == 15  # nothing running yet
     assert body["active_agents"] == 0
 
 
 def test_departments_list(client):
     body = client.get("/api/org/departments").json()
-    assert len(body) == 19
+    assert len(body) == 8
     keys = {d["key"] for d in body}
     assert keys == {
         "executive", "product", "architecture", "engineering", "qa", "security",
-        "devops", "documentation", "release",
-        "rd", "finance", "hr", "marketing", "sales", "customer_support",
-        "data_analytics", "legal", "strategy", "innovation",
+        "devops", "delivery",
     }
     for dept in body:
         assert dept["manager_name"], f"{dept['key']} has no manager shown"
@@ -60,23 +58,14 @@ def test_departments_list(client):
 
 def test_agents_list_contains_every_role(client):
     body = client.get("/api/org/agents").json()
-    assert len(body) == 49
+    assert len(body) == 15
     keys = {a["agent_key"] for a in body}
     for expected in (
-        "chief-ai-officer", "product-manager", "business-analyst", "solution-architect",
-        "ui-ux-architect", "database-architect", "api-architect", "engineering-manager",
-        "frontend-developer", "backend-developer", "database-developer",
-        "integration-engineer", "qa-manager", "functional-tester", "api-tester",
-        "ui-automation-tester", "performance-tester", "regression-tester",
-        "security-manager", "app-security-auditor", "dependency-security-auditor",
-        "code-security-reviewer", "devops-manager", "infrastructure-engineer",
-        "ci-cd-engineer", "docker-engineer", "deployment-engineer", "monitoring-engineer",
-        "documentation-manager", "technical-writer", "api-documenter",
-        "user-documentation-writer", "release-manager", "approval-manager",
-        "agent-monitor",
-        "chief-of-staff", "coo", "cto", "cfo", "chro", "cmo", "cso", "ciso", "cpo",
-        "head-of-rd", "head-of-customer-support", "head-of-data-analytics",
-        "general-counsel", "head-of-innovation",
+        "cto", "decision-manager", "chief-ai-officer", "product-manager",
+        "solution-architect", "ui-ux-designer", "engineering-manager",
+        "frontend-developer", "backend-developer", "database-engineer",
+        "qa-engineer", "security-engineer", "devops-engineer",
+        "technical-writer", "release-manager",
     ):
         assert expected in keys, f"missing agent {expected}"
 
@@ -91,7 +80,7 @@ def test_agents_list_contains_every_role(client):
 
 def test_agents_by_department_filter(client):
     body = client.get("/api/org/agents", params={"department": "Quality Assurance"}).json()
-    assert len(body) == 6
+    assert len(body) == 1
     assert all(a["department"] == "Quality Assurance" for a in body)
 
 
@@ -116,14 +105,14 @@ def test_cto_is_highest_authority(client):
     assert cto["reporting_manager_name"] is None
     assert cto["reporting_manager_agent_id"] is None
     assert cto["level"] == 1
-    assert cto["department"] == "Executive & Operations"
+    assert cto["department"] == "Executive & Decisions"
 
 
 def test_chief_ai_officer_reports_to_cto(client):
     chief = client.get("/api/org/agents/chief-ai-officer").json()
-    assert chief["reporting_manager_name"] == "Chief Technology Officer"
+    assert chief["reporting_manager_name"] == "CTO"
     assert chief["level"] == 3
-    assert chief["department"] == "Executive & Operations"
+    assert chief["department"] == "Executive & Decisions"
 
 
 def test_agent_activity_endpoint_empty_initially(client):
@@ -139,11 +128,7 @@ def test_hierarchy_tree(client):
     assert root_keys == {"cto"}
     root = next(n for n in body["tree"] if n["agent_key"] == "cto")
     child_keys = {c["agent_key"] for c in root["children"]}
-    assert {
-        "approval-manager", "chief-ai-officer",
-        "cfo", "cso", "ciso", "coo", "chro", "cmo", "cpo",
-        "head-of-rd", "head-of-data-analytics",
-    } <= child_keys
+    assert child_keys == {"decision-manager", "chief-ai-officer"}
 
     def walk(nodes):
         for node in nodes:
@@ -151,10 +136,9 @@ def test_hierarchy_tree(client):
             yield from walk(node.get("children", []))
 
     all_keys = set(walk(body["tree"]))
-    # Department leads and specialists sit deeper in the reporting chain.
-    assert {"solution-architect", "engineering-manager", "qa-manager", "security-manager"} <= all_keys
-    assert {"backend-developer", "frontend-developer", "business-analyst"} <= all_keys
-    assert len(body["departments"]) == 19
+    assert {"solution-architect", "engineering-manager", "qa-engineer", "security-engineer"} <= all_keys
+    assert {"backend-developer", "frontend-developer", "product-manager"} <= all_keys
+    assert len(body["departments"]) == 8
 
 
 def test_patch_agent_updates_model_and_regenerates(client):
@@ -192,19 +176,19 @@ def test_generate_agents_endpoint(client):
     resp = client.post("/api/org/generate-agents")
     assert resp.status_code == 200
     body = resp.json()
-    assert body["generated"] == 49
-    assert len(body["files"]) == 49
+    assert body["generated"] == 15
+    assert len(body["files"]) == 15
 
 
 def test_audit_log_written_for_agent_update(client):
-    client.patch("/api/org/agents/business-analyst", json={"steps_limit": 33})
+    client.patch("/api/org/agents/product-manager", json={"steps_limit": 33})
     from app.db import db_session
     from app.models import AuditLog, Agent
     from sqlalchemy import select
 
     with db_session() as db:
         agent = db.execute(
-            select(Agent).where(Agent.agent_key == "business-analyst")
+            select(Agent).where(Agent.agent_key == "product-manager")
         ).scalar_one()
         entries = db.execute(
             select(AuditLog).where(AuditLog.entity_id == agent.id)

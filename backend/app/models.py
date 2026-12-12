@@ -28,7 +28,7 @@ from .db import Base
 # Status vocabularies (kept in one place; mirrored in docs and frontend)
 # ---------------------------------------------------------------------------
 
-AGENT_STATUSES = ("idle", "working", "blocked", "error", "offline")
+AGENT_STATUSES = ("idle", "working", "blocked", "error", "offline", "retired")
 TASK_STATUSES = (
     "backlog",
     "assigned",
@@ -73,6 +73,26 @@ APPROVAL_KINDS = (
     "destructive_operation",
 )
 EXECUTION_STATUSES = ("running", "succeeded", "failed", "interrupted", "rejected_duplicate")
+
+# --- Phase 3 M1: durable execution lifecycle --------------------------------
+# `status` stays for backward compatibility and is written in parallel. `state`
+# is the durable lifecycle the orchestrator acts on.
+EXECUTION_STATES = (
+    "pending",
+    "queued",
+    "dispatching",
+    "running",
+    "waiting",
+    "retrying",
+    "completed",
+    "failed",
+    "cancelled",
+)
+# Every state except a terminal one. A live row still owns its task.
+LIVE_EXECUTION_STATES = ("pending", "queued", "dispatching", "running", "waiting", "retrying")
+# One row in these states may exist per task (the duplicate guard).
+OCCUPYING_EXECUTION_STATES = ("dispatching", "running", "waiting")
+TERMINAL_EXECUTION_STATES = ("completed", "failed", "cancelled")
 
 # Phase 0 RBAC. `ceo` is the only role allowed to mutate state; `auditor` is
 # deliberately read-only. Agent identities carry the synthetic `agent` role.
@@ -312,9 +332,6 @@ class Project(Base, TimestampMixin):
     description: Mapped[str] = mapped_column(Text, default="")
     priority: Mapped[str] = mapped_column(String(20), default="medium")
     status: Mapped[str] = mapped_column(String(40), default="draft")
-    requirement_doc_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    requirement_doc_name: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
-    requirement_doc_hash: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
     workspace_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     progress_pct: Mapped[int] = mapped_column(Integer, default=0)
     paused_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
@@ -328,8 +345,6 @@ class Project(Base, TimestampMixin):
     github_working_branch: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     github_connection_status: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
     github_last_sync_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    requirement_processing_status: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
-    requirement_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     # Post-deployment ticketing scope. Existing projects are back-filled to the
     # single seeded organisation on startup.
     organisation_id: Mapped[Optional[str]] = mapped_column(
@@ -449,6 +464,9 @@ class Task(Base, TimestampMixin):
     model_override: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     # When the task became eligible to run (creation or dependency release).
     ready_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    # Extra write scopes granted to this task (for example a recovery task
+    # limited to the failing stage's folders). Never unrestricted.
+    write_grants: Mapped[list] = mapped_column(JSON, default=list)
 
 
 class TaskDependency(Base, TimestampMixin):
@@ -482,6 +500,15 @@ class TaskExecution(Base, TimestampMixin):
             unique=True,
             sqlite_where=text("status = 'running'"),
         ),
+        # Phase 3 M1 duplicate guard on the durable lifecycle state.
+        Index(
+            "uq_active_exec",
+            "task_id",
+            unique=True,
+            sqlite_where=text(
+                "state IN ('dispatching', 'running', 'waiting')"
+            ),
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("exe"))
@@ -512,6 +539,103 @@ class TaskExecution(Base, TimestampMixin):
     tokens_in: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     tokens_out: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     cost_usd: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    # Files this session changed, with the hashes used by the permission
+    # check. Status: allowed | restored | quarantined | third_party_modified.
+    modified_files: Mapped[list] = mapped_column(JSON, default=list)
+
+    # --- Phase 3 M1: durable lifecycle and ownership ---------------------
+    # Fine-grained lifecycle state. NULL only on rows created before the
+    # migration; those keep their legacy `status` meaning.
+    state: Mapped[Optional[str]] = mapped_column(String(20), nullable=True, index=True)
+    state_changed_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    # Which orchestrator process owns this execution right now.
+    instance_id: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)
+    # Incremented on every ownership transfer; every later write is a
+    # compare-and-set on this value so a stale monitor cannot win.
+    ownership_epoch: Mapped[Optional[int]] = mapped_column(Integer, default=0, nullable=True)
+    cancel_requested_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    cancel_reason: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+
+
+class FileClaim(Base):
+    """A live claim on one file path, held by one running execution.
+
+    Two agents may never write the same file at the same time. The claim is
+    renewed by the session heartbeat and released on completion, failure,
+    cancellation or expiry.
+    """
+
+    __tablename__ = "file_claims"
+    __table_args__ = (
+        Index("ix_file_claim_project_path", "project_id", "path", "released_at"),
+        Index("ix_file_claim_task", "task_id"),
+        Index("ix_file_claim_session", "session_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("clm"))
+    project_id: Mapped[str] = mapped_column(
+        String(40), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    task_id: Mapped[str] = mapped_column(
+        String(40), ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False
+    )
+    agent_id: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    session_id: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)
+    path: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[int] = mapped_column(Integer, default=now_ms)
+    heartbeat_at: Mapped[int] = mapped_column(Integer, default=now_ms)
+    released_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    release_reason: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+
+
+class TaskStateTransition(Base):
+    """Append-only record of every execution state change.
+
+    This is the durable history the orchestrator and the operator read after a
+    restart: what changed, when, why, and who changed it. Rows are never updated.
+    """
+
+    __tablename__ = "task_state_transitions"
+    __table_args__ = (
+        Index("ix_tst_task", "task_id", "created_at"),
+        Index("ix_tst_exec", "execution_id", "created_at"),
+        Index("ix_tst_project", "project_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("trn"))
+    task_id: Mapped[str] = mapped_column(
+        String(40), ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False
+    )
+    execution_id: Mapped[Optional[str]] = mapped_column(
+        String(40), ForeignKey("task_executions.id", ondelete="SET NULL"), nullable=True
+    )
+    project_id: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    from_state: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    to_state: Mapped[str] = mapped_column(String(20), nullable=False)
+    reason_code: Mapped[str] = mapped_column(String(60), default="", nullable=False)
+    actor: Mapped[str] = mapped_column(String(80), default="orchestrator", nullable=False)
+    detail: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[int] = mapped_column(Integer, default=now_ms, index=True)
+
+
+class OrchestratorLease(Base):
+    """Single-row lease that names the one dispatcher process.
+
+    A second process may serve the API, but only the lease holder dispatches and
+    consumes the OpenCode event stream. The row expires, so a crashed holder is
+    replaced without manual action.
+    """
+
+    __tablename__ = "orchestrator_leases"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    instance_id: Mapped[str] = mapped_column(String(60), nullable=False)
+    host: Mapped[str] = mapped_column(String(120), default="", nullable=False)
+    pid: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    started_at: Mapped[int] = mapped_column(Integer, default=now_ms, nullable=False)
+    heartbeat_at: Mapped[int] = mapped_column(Integer, default=now_ms, nullable=False)
+    expires_at: Mapped[int] = mapped_column(Integer, default=now_ms, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="active", nullable=False)
 
 
 class TaskDeliverable(Base, TimestampMixin):

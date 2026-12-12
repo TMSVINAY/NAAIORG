@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
-from ..models import Project, Task, TaskExecution
+from ..models import GitHubActivity, Project, Task, TaskExecution
+from ..orchestrator.stages import STAGES
 
 # Statuses in which execution may be paused. There are no awaiting-approval
 # states: the autonomous hierarchy resolves work without blocking the project.
@@ -76,8 +77,51 @@ def requires_ceo_for_delete(project: Project) -> bool:
     return False
 
 
+def _phase_completed_keys(db: Session, project_id: str) -> set[str]:
+    rows = (db.query(GitHubActivity)
+            .filter_by(project_id=project_id, event_type="phase.completed", event_status="ok")
+            .all())
+    return {(r.details or {}).get("phase_key") for r in rows if (r.details or {}).get("phase_key")}
+
+
+def _phase_started_key(db: Session, project_id: str):
+    row = (db.query(GitHubActivity)
+           .filter_by(project_id=project_id, event_type="phase.started", event_status="ok")
+           .order_by(GitHubActivity.created_at.desc()).first())
+    return (row.details or {}).get("phase_key") if row else None
+
+
+def next_phase_to_start(db: Session, project: Project):
+    """(phase_number, stage_key) the user may start now, or None.
+
+    Phase 1 is startable from onboarding. Any later phase requires the
+    previous phase's explicit ``phase.completed`` record.
+    """
+    if project.paused_at or (project.status or "") in TERMINAL_STATUSES:
+        return None
+    if not getattr(project, "github_repo_url", None):
+        return None
+    if (project.status or "") in PRE_SUBMISSION_STATUSES:
+        return (1, STAGES[0].key)
+    idx = next((i for i, s in enumerate(STAGES) if s.key == project.status), None)
+    if idx is None or idx + 1 >= len(STAGES):
+        return None
+    if STAGES[idx].key not in _phase_completed_keys(db, project.id):
+        return None
+    nxt = STAGES[idx + 1]
+    return (idx + 2, nxt.key)
+
+
 def available_actions(db: Session, project: Project) -> list[str]:
     actions = []
+    nxt = next_phase_to_start(db, project)
+    if nxt is not None:
+        actions.append(f"phase_start:{nxt[0]}:{nxt[1]}")
+    if (project.status or "") in ACTIVE_STATUSES and _phase_started_key(db, project.id) == project.status \
+            and project.status not in _phase_completed_keys(db, project.id):
+        idx = next((i for i, s in enumerate(STAGES) if s.key == project.status), None)
+        if idx is not None:
+            actions.append(f"phase_complete:{idx + 1}:{project.status}")
     if can_pause_project(db, project):
         actions.append("pause")
     if can_resume_project(project):

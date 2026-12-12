@@ -1,4 +1,4 @@
-﻿"""Project management router (extended per architecture-v2 A4)."""
+"""Project management router (extended per architecture-v2 A4)."""
 
 from __future__ import annotations
 
@@ -54,12 +54,18 @@ class ProjectCreate(BaseModel):
     priority: str = "medium"
     target_directory: Optional[str] = None
     slug: Optional[str] = None
-    # legacy fields kept additively
-    requirement_doc_path: Optional[str] = None
     # GitHub intake
     github_repo_url: Optional[str] = None
     github_verified: bool = False
     github_branch: Optional[str] = None
+
+
+class PhaseStartRequest(BaseModel):
+    phase_number: int
+
+
+class PhaseCompleteRequest(BaseModel):
+    pass
 
 
 def _unique_slug(db: Session, base: str) -> str:
@@ -119,7 +125,6 @@ def _serialize(db: Session, p: Project, detail: bool = False) -> dict[str, Any]:
         "effective_status": "paused" if p.paused_at else p.status,
         "paused": bool(p.paused_at),
         "organisation_id": p.organisation_id,
-        "requirement_doc_path": p.requirement_doc_path,
         "workspace_path": p.workspace_path,
         "progress_pct": p.progress_pct,
         "created_at": p.created_at, "updated_at": p.updated_at,
@@ -147,9 +152,8 @@ def _serialize(db: Session, p: Project, detail: bool = False) -> dict[str, Any]:
         "github_working_branch": p.github_working_branch,
         "github_connection_status": p.github_connection_status,
         "github_last_sync_at": p.github_last_sync_at,
-        "requirement_processing_status": p.requirement_processing_status,
-        "requirement_summary": p.requirement_summary,
         **_counts(db, p.id),
+
     }
     if detail:
         d["stages"] = _stage_counts(db, p.id)
@@ -248,11 +252,19 @@ def create_project(payload: ProjectCreate, db: Session = Depends(get_db)):
             ensure_repo_checkout(workspace, repo_meta["repository_url"], working_branch, token=token)
         except GitHubError as e:
             raise HTTPException(400, str(e)) from e
+        # Onboarding discovery only: documentation is recorded, never executed.
+        from ..github.discovery import discover_repository_structure
+        _repo_dir = workspace / "repo"
+        _structure = discover_repository_structure(_repo_dir) if _repo_dir.is_dir() else {}
+        repo_meta["discovery"] = {
+            "total_files": _structure.get("total_files", 0),
+            "top_level_dirs": _structure.get("top_level_dirs", []),
+            "files_by_category": _structure.get("files_by_category", {}),
+        }
 
     p = Project(
         name=name, slug=slug, description=payload.description,
-        priority=payload.priority or "medium", status="awaiting_requirements",
-        requirement_doc_path=payload.requirement_doc_path,
+        priority=payload.priority or "medium",         status="awaiting_requirements",
         organisation_id=ensure_default_organisation(db).id,
         workspace_path=str(workspace),
         github_repo_url=repo_meta["repository_url"] if repo_meta else repo_url,
@@ -269,10 +281,12 @@ def create_project(payload: ProjectCreate, db: Session = Depends(get_db)):
     if repo_meta:
         db.add(GitHubActivity(
             project_id=p.id, event_type="repository.connected", branch_name=working_branch,
-            event_status="verified",
+            event_status="verified", commit_sha=repo_meta.get("branch_sha"),
             details={"repository": repo_meta.get("full_name"), "visibility": repo_meta.get("visibility"),
                      "default_branch": repo_meta.get("default_branch"),
-                     "selected_branch": working_branch},
+                     "selected_branch": working_branch,
+                     "commit_sha": repo_meta.get("branch_sha"),
+                     "discovery": repo_meta.get("discovery", {})},
         ))
         db.commit()
     emit(db, "project.created", f"Project created: {p.name}", project_id=p.id,
@@ -502,3 +516,189 @@ def delete_project(project_id: str, request: Request, delete_workspace: bool = T
           before={"name": name, "status": deleted_status, "workspace_path": ws},
           after={"deleted": True}, commit=True)
     return {"deleted": True, "project_id": project_id, "workspace_removed": removed_ws}
+
+# ---------------------------------------------------------------------------
+# Manual major-phase execution (manual gate between phases)
+# ---------------------------------------------------------------------------
+def _stage_index(status: str) -> Optional[int]:
+    for i, s in enumerate(STAGES):
+        if s.key == status:
+            return i
+    return None
+
+
+def _latest_phase_activity(db: Session, project_id: str, event_type: str):
+    return (db.query(GitHubActivity)
+            .filter_by(project_id=project_id, event_type=event_type, event_status="ok")
+            .order_by(GitHubActivity.created_at.desc()).first())
+
+
+def _phase_is_active(db: Session, project_id: str) -> bool:
+    started = _latest_phase_activity(db, project_id, "phase.started")
+    completed = _latest_phase_activity(db, project_id, "phase.completed")
+    return started is not None and (completed is None or started.created_at > completed.created_at)
+
+
+@router.post("/{project_id}/phases/{phase_number}/start")
+def start_phase(project_id: str, phase_number: int, db: Session = Depends(get_db)):
+    """Manually start a major phase. User must call this explicitly.
+
+    Pins the branch commit SHA at start, checks the checkout out detached at
+    that SHA, records the discovered document paths, then creates the phase
+    tasks. No other code path (creation, connect, discovery, task completion,
+    Decision Manager, recovery) may start a phase or create these tasks.
+    """
+    project = db.query(Project).filter_by(id=project_id).first()
+    if not project:
+        raise HTTPException(404, "project not found")
+    if project.paused_at:
+        raise HTTPException(409, "project is paused")
+    if project.status in ("completed", "failed", "cancelled"):
+        raise HTTPException(409, f"project in status '{project.status}' cannot start a phase")
+    if phase_number < 1 or phase_number > len(STAGES):
+        raise HTTPException(400, f"phase_number must be 1..{len(STAGES)}")
+    stage = STAGES[phase_number - 1]
+
+    # Ordering: phase 1 from onboarding; later phases only after the previous
+    # phase was explicitly completed by the user.
+    if project.status in ("awaiting_requirements", "draft"):
+        if phase_number != 1:
+            raise HTTPException(409, "only phase 1 can start from awaiting_requirements")
+    else:
+        current_idx = _stage_index(project.status or "")
+        if current_idx is None:
+            raise HTTPException(409, f"project status '{project.status}' cannot start a phase")
+        if phase_number - 1 <= current_idx:
+            raise HTTPException(409, f"phase {phase_number} already passed or current")
+        if phase_number - 1 > current_idx + 1:
+            raise HTTPException(409, f"must start phase {current_idx + 2} next (got {phase_number})")
+        prev = STAGES[phase_number - 2]
+        prev_completed = _latest_phase_activity(db, project.id, "phase.completed")
+        if prev_completed is None or (prev_completed.details or {}).get("phase_key") != prev.key:
+            raise HTTPException(409, f"previous phase '{prev.key}' must be completed by the user first")
+
+    if not project.github_repo_url:
+        raise HTTPException(400, "Project has no connected GitHub repository.")
+    ws = Path(project.workspace_path) if project.workspace_path else None
+    if not ws:
+        raise HTTPException(409, "project has no workspace")
+
+    try:
+        token = resolve_git_token(db, project)
+        branch = project.github_working_branch or project.github_default_branch
+        meta = verify_repository(project.github_repo_url, branch=branch, token=token)
+        commit_sha = meta.get("branch_sha")
+        if not commit_sha:
+            raise GitHubError("Could not resolve the selected branch commit SHA.")
+        # Pin the checkout at exactly this commit before any agent runs.
+        ensure_repo_checkout(ws, project.github_repo_url, branch,
+                             token=token, commit_sha=commit_sha)
+    except GitHubError as e:
+        raise HTTPException(400, f"GitHub verification failed: {e}") from e
+
+    from ..github.discovery import discover_repository_structure
+    repo_dir = ws / "repo"
+    structure = discover_repository_structure(repo_dir) if repo_dir.is_dir() else {}
+    doc_paths = sorted(
+        e["path"] for entries in (structure.get("files_by_category") or {}).values() for e in entries
+        if e.get("category") in ("requirement", "technical-design", "ui-reference", "general")
+    )
+    db.add(GitHubActivity(project_id=project.id, event_type="phase.started",
+                          event_status="ok", branch_name=branch, commit_sha=commit_sha,
+                          details={"phase_number": phase_number, "phase_key": stage.key,
+                                   "commit_sha": commit_sha, "branch": branch,
+                                   "document_paths": doc_paths}))
+    project.status = stage.key
+    project.phase_started_at = now_ms()
+    db.commit()
+
+    from ..orchestrator.stages import create_stage_tasks
+    tasks_created = create_stage_tasks(db, project, stage.key)
+    emit(db, "phase.started", f"Phase {phase_number} ({stage.label}) started manually",
+         project_id=project.id, payload={"phase_number": phase_number, "phase_key": stage.key,
+                                         "commit_sha": commit_sha, "branch": branch,
+                                         "documents": len(doc_paths),
+                                         "tasks_created": len(tasks_created)}, commit=True)
+    audit(db, "phase.started", entity_type="project", entity_id=project.id, commit=True,
+          after={"phase_number": phase_number, "phase_key": stage.key, "commit_sha": commit_sha})
+    return {
+        "project_id": project.id,
+        "phase_number": phase_number,
+        "phase_key": stage.key,
+        "label": stage.label,
+        "status": project.status,
+        "commit_sha": commit_sha,
+        "branch": branch,
+        "document_paths": doc_paths,
+        "tasks_created": len(tasks_created),
+    }
+
+
+@router.post("/{project_id}/phases/{phase_number}/complete")
+def complete_phase(project_id: str, phase_number: int, db: Session = Depends(get_db)):
+    """Mark a phase complete. Does NOT automatically start the next phase.
+
+    For the final phase this is also the only path that may complete the
+    project, and only when the full completion gate passes.
+    """
+    project = db.query(Project).filter_by(id=project_id).first()
+    if not project:
+        raise HTTPException(404, "project not found")
+    if phase_number < 1 or phase_number > len(STAGES):
+        raise HTTPException(400, f"phase_number must be 1..{len(STAGES)}")
+    stage = STAGES[phase_number - 1]
+    if project.status != stage.key:
+        raise HTTPException(409, f"project is in status '{project.status}', not '{stage.key}'")
+    if not _phase_is_active(db, project.id):
+        raise HTTPException(409, "no manually started phase is active for this project")
+
+    tasks = stage_tasks(db, project.id, stage.key)
+    if not tasks:
+        raise HTTPException(400, f"phase {phase_number} has no tasks")
+    incomplete = [t.task_key for t in tasks if t.status != "completed"]
+    if incomplete:
+        raise HTTPException(409, f"phase cannot complete: tasks not completed: {', '.join(incomplete[:10])}")
+    if db.query(AgentQuestion).filter_by(project_id=project.id, status="open").count():
+        raise HTTPException(409, "phase cannot complete: open questions remain")
+    for t in tasks:
+        dlv = db.query(TaskDeliverable).filter_by(task_id=t.id).first()
+        if dlv is None:
+            raise HTTPException(409, f"task {t.task_key} has no deliverable")
+        if any("MISSING:" in (f or "") for f in (dlv.files_changed or [])):
+            raise HTTPException(409, f"task {t.task_key} has missing deliverables")
+
+    started = _latest_phase_activity(db, project.id, "phase.started")
+    pinned_sha = started.commit_sha if started else None
+    pinned_paths = (started.details or {}).get("document_paths", []) if started else []
+    is_final = stage.next_key is None
+
+    if is_final:
+        from ..orchestrator.service import _completion_blockers, _complete_project
+        blockers = _completion_blockers(db, project)
+        if blockers:
+            raise HTTPException(409, "project completion blocked: " + "; ".join(blockers[:5]))
+    db.add(GitHubActivity(project_id=project.id, event_type="phase.completed",
+                          event_status="ok", commit_sha=pinned_sha,
+                          details={"phase_number": phase_number, "phase_key": stage.key,
+                                   "commit_sha": pinned_sha,
+                                   "document_paths": pinned_paths,
+                                   "tasks": len(tasks)}))
+    db.commit()
+    emit(db, "phase.completed", f"Phase {phase_number} ({stage.label}) completed manually",
+         project_id=project.id, payload={"phase_number": phase_number, "phase_key": stage.key,
+                                         "commit_sha": pinned_sha}, commit=True)
+    audit(db, "phase.completed", entity_type="project", entity_id=project.id, commit=True,
+          after={"phase_number": phase_number, "phase_key": stage.key, "commit_sha": pinned_sha})
+    if is_final:
+        from ..orchestrator.service import _complete_project
+        _complete_project(db, project)
+    return {
+        "project_id": project.id,
+        "phase_number": phase_number,
+        "phase_key": stage.key,
+        "label": stage.label,
+        "status": project.status,
+        "commit_sha": pinned_sha,
+        "completed_at": now_ms(),
+        "next_action": "project_completed" if is_final else "start_next_phase_manually",
+    }

@@ -24,7 +24,8 @@ from ..github.service import (
     resolve_git_token,
 )
 from ..governance.secrets import _encrypt, _decrypt
-from ..models import Project, GitCredential, now_ms, new_id
+from ..models import Project, GitCredential, GitHubActivity, now_ms, new_id
+from ..orchestrator.stages import STAGES
 
 router = APIRouter(prefix="/api/git", tags=["git"])
 
@@ -238,10 +239,11 @@ def switch_project_branch(project_id: str, payload: dict, db: Session = Depends(
     if not branch:
         raise HTTPException(400, "branch required")
     repo_dir, p, token = _project_repo_dir(db, project_id)
-    # check uncommitted
+    _guard_not_active_phase(db, p)
+    # A force flag never overwrites uncommitted user changes.
     st = working_tree_status(repo_dir, token=token)
-    if not st["clean"] and not (payload or {}).get("force"):
-        raise HTTPException(409, "uncommitted changes present")
+    if not st["clean"]:
+        raise HTTPException(409, "uncommitted changes present; commit or discard them yourself before switching branches")
     try:
         res = switch_branch(repo_dir, branch, create=False, token=token)
     except GitHubError as e:
@@ -258,6 +260,10 @@ def create_project_branch(project_id: str, payload: dict, db: Session = Depends(
     if not branch:
         raise HTTPException(400, "branch required")
     repo_dir, p, token = _project_repo_dir(db, project_id)
+    _guard_not_active_phase(db, p)
+    st = working_tree_status(repo_dir, token=token)
+    if not st["clean"]:
+        raise HTTPException(409, "uncommitted changes present; commit or discard them yourself before creating a branch")
     try:
         res = create_branch(repo_dir, branch, base=base, token=token)
     except GitHubError as e:
@@ -265,6 +271,21 @@ def create_project_branch(project_id: str, payload: dict, db: Session = Depends(
     p.github_working_branch = branch
     db.commit()
     return res
+
+
+def _guard_not_active_phase(db: Session, project: Project) -> None:
+    """Block branch moves while a manually started phase pins the checkout."""
+    started = (db.query(GitHubActivity)
+               .filter_by(project_id=project.id, event_type="phase.started", event_status="ok")
+               .order_by(GitHubActivity.created_at.desc()).first())
+    if started is None:
+        return
+    completed = (db.query(GitHubActivity)
+                 .filter_by(project_id=project.id, event_type="phase.completed", event_status="ok")
+                 .order_by(GitHubActivity.created_at.desc()).first())
+    if completed is None or started.created_at > completed.created_at:
+        raise HTTPException(409, "A phase is active; its pinned snapshot cannot be moved. "
+                                 "Complete the phase before switching or creating branches.")
 
 
 @router.get("/projects/{project_id}/status")

@@ -21,7 +21,10 @@ class Base(DeclarativeBase):
 
 
 def _connect_args(path: Path) -> dict:
-    return {"check_same_thread": False, "timeout": 30}
+    return {
+        "check_same_thread": False,
+        "timeout": 30,  # PRAGMA busy_timeout=30000 milliseconds
+    }
 
 
 def _make_engine(db_path: Path) -> Engine:
@@ -34,7 +37,7 @@ def _make_engine(db_path: Path) -> Engine:
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA journal_mode=WAL")
         cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.execute("PRAGMA busy_timeout=10000")
+        cursor.execute("PRAGMA busy_timeout=30000")
         cursor.close()
 
     return engine

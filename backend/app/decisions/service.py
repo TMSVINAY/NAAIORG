@@ -7,9 +7,11 @@ transition is written to the tamper-evident audit chain.
 
 Autonomy model
 --------------
-The CTO is the highest technical decision authority. The AI Approval Manager
-(Deputy CTO) resolves routine questions within delegated policy and escalates
-only genuinely high-risk matters to the CTO. Unknown approval subjects fail
+The CTO is the highest technical decision authority. The Decision Manager
+(Deputy CTO) resolves routine technical questions within delegated policy and
+escalates only genuinely high-risk matters to the CTO. Protected subjects
+(security, permission, destructive operations, scope changes and phase
+boundaries) are never resolved by the Decision Manager. Unknown subjects fail
 closed to the CTO, never to the human Product Owner, so no routine work stalls.
 """
 
@@ -56,6 +58,22 @@ HIGH_RISK_KINDS = {"security", "deployment", "scope", "requirement", "financial"
                    "destructive", "architecture"}
 
 MAJOR_DECISION_KINDS = {"architecture", "security", "deployment", "destructive"}
+
+DECISION_MANAGER = "decision-manager"
+LEGACY_DECISION_MANAGER = "approval-manager"
+
+# Subjects the Decision Manager may never decide. They need the CTO, and a
+# phase boundary needs the user. No agent may advance a phase.
+PROTECTED_KINDS = {
+    "security",
+    "permission",
+    "deployment",
+    "scope",
+    "requirement",
+    "financial",
+    "destructive",
+    "phase_boundary",
+}
 
 
 def public(row: Decision) -> dict[str, Any]:
@@ -136,12 +154,17 @@ def decision_owner(db: Session, kind: str) -> str:
     Deputy CTO acts as fallback.
     """
     if not cto_available(db):
-        return "approval-manager"
-    return "cto" if kind in HIGH_RISK_KINDS else "approval-manager"
+        return DECISION_MANAGER
+    return "cto" if kind in HIGH_RISK_KINDS else DECISION_MANAGER
 
 
 def _classify_question(text: str) -> str:
     t = (text or "").lower()
+    if any(w in t for w in ("next phase", "next stage", "advance phase", "advance stage",
+                            "start phase", "start stage", "phase boundary")):
+        return "phase_boundary"
+    if any(w in t for w in ("permission", "write scope", "shell access", "file claim")):
+        return "permission"
     if any(w in t for w in ("security", "vulnerab", "secret", "owasp", "exploit", "auth bypass")):
         return "security"
     if any(w in t for w in ("deploy", "production", "release", "rollback", "staging")):
@@ -299,6 +322,13 @@ def resolve_decision(
     if row.status != "proposed":
         raise ValueError(f"decision already {row.status}")
 
+    if row.kind in PROTECTED_KINDS:
+        if row.kind == "phase_boundary" and actor_type != "human":
+            raise ValueError("a phase boundary is decided by the user, not by an agent")
+        if actor_type != "human" and decided_by not in ("cto",):
+            raise ValueError(
+                f"decision kind '{row.kind}' is protected; only the CTO may decide it")
+
     # Only genuinely human-reserved operational subjects fail closed. All
     # development approval subjects are now CTO authority.
     authority = authority_for(db, row.kind)
@@ -410,10 +440,14 @@ def auto_resolve_question(
     existing = db.query(Decision).filter(Decision.source_question_id == q.id).first()
     if existing is not None:
         if existing.status == "proposed":
+            if existing.kind in PROTECTED_KINDS:
+                # Protected subjects wait for the CTO. The Decision Manager
+                # never resolves them.
+                return existing
             # A stale/escalated question already has a proposal. Resolve it now
             # through the autonomous hierarchy instead of leaving it open.
             owner = decision_owner(db, existing.kind)
-            decided_by = owner if cto_available(db) or owner != "cto" else "approval-manager"
+            decided_by = owner if cto_available(db) or owner != "cto" else DECISION_MANAGER
             resolve_decision(
                 db,
                 existing.id,
@@ -437,6 +471,42 @@ def auto_resolve_question(
     text = f"{q.question}\n{q.context or ''}"
     kind = _classify_question(text)
     owner = decision_owner(db, kind)
+
+    if kind in PROTECTED_KINDS:
+        # Protected subjects are recorded and escalated, never decided here.
+        proposal = create_proposal(
+            db,
+            title=f"Protected {kind} question: {q.question[:150]}",
+            body=q.context or "",
+            kind=kind,
+            project_id=q.project_id,
+            requested_by_agent_id=q.agent_id,
+            source_question_id=q.id,
+            source_task_id=q.task_id,
+            actor_type="agent",
+            actor_id=actor_id,
+        )
+        proposal.decision_level = "cto_review"
+        proposal.authority_level = "protected"
+        proposal.risk_assessment = {
+            "level": "high",
+            "protected": True,
+            "escalation_required": True,
+            "reason": (f"'{kind}' is a protected subject; the Decision Manager may not "
+                       "decide it"),
+        }
+        proposal.instructions = (
+            "CTO review required. No automatic change to permissions, security, "
+            "destructive operations or phase boundaries."
+        )
+        db.commit()
+        emit(db, "decision.escalated",
+             f"Protected {kind} question escalated for CTO review",
+             project_id=q.project_id, agent_id=q.agent_id, task_id=q.task_id,
+             payload={"decision_id": proposal.id, "kind": kind, "protected": True},
+             commit=True)
+        return proposal
+
     prior = _prior_decision(db, q.project_id, kind)
 
     if prior is not None:
@@ -448,7 +518,8 @@ def auto_resolve_question(
         )
         instructions = prior.instructions or "Proceed consistently with the accepted decision."
         alternatives = ["Re-open the earlier decision", "Leave the task blocked"]
-        risk = {"level": "low", "basis": f"existing decision {prior.id}"}
+        risk = {"level": "low", "basis": f"existing decision {prior.id}",
+                "confidence": "high"}
     else:
         context = _workspace_context(db, q.project_id)
         excerpt = ""
@@ -472,7 +543,9 @@ def auto_resolve_question(
         )
         alternatives = ["Defer until more information exists", "Leave the task blocked"]
         risk = {"level": "medium" if kind in HIGH_RISK_KINDS else "low",
-                "basis": "policy-conformant in-scope decision"}
+                "basis": "policy-conformant in-scope decision",
+                "confidence": "medium" if context else "low",
+                "evidence": "approved documents searched" if context else "no matching evidence found"}
 
     proposal = create_proposal(
         db,
@@ -486,7 +559,7 @@ def auto_resolve_question(
         actor_type="agent",
         actor_id=actor_id,
     )
-    decided_by = owner if cto_available(db) or owner != "cto" else "approval-manager"
+    decided_by = owner if cto_available(db) or owner != "cto" else DECISION_MANAGER
     authority_level = "ai_executive" if decided_by == "cto" else "deputy_fallback"
     resolve_decision(
         db,
@@ -544,7 +617,7 @@ def escalate_stale_questions(
         .all()
     )
     created: list[Decision] = []
-    deputy = str(_governance(db).get("deputy_cto_agent_key") or "approval-manager")
+    deputy = str(_governance(db).get("deputy_cto_agent_key") or DECISION_MANAGER)
     fallback_level = str(_governance(db).get("fallback_decision_level") or "deputy_fallback")
 
     for q in stale:
@@ -569,6 +642,9 @@ def escalate_stale_questions(
         )
         created.append(proposal)
         owner = decision_owner(db, proposal.kind)
+        if proposal.kind in PROTECTED_KINDS:
+            # Keep the proposal open for the CTO; no automatic resolution.
+            continue
         if not cto_available(db):
             resolve_decision(
                 db,
@@ -583,8 +659,8 @@ def escalate_stale_questions(
                 instructions="Proceed with the approved plan; no human action required.",
                 authority_level=fallback_level,
             )
-        elif owner == "approval-manager":
-            # Routine question: Deputy CTO resolves within delegated policy.
+        elif owner == DECISION_MANAGER:
+            # Routine question: the Decision Manager resolves within delegated policy.
             resolve_decision(
                 db,
                 proposal.id,
@@ -663,7 +739,7 @@ def decision_centre(
 
     open_questions = [x for x in questions if x.status == "open"]
     auto_resolved = [x for x in questions if x.status == "answered" and (
-        (x.answered_by or "").startswith(("cto", "deputy:", "approval-manager", "system"))
+        (x.answered_by or "").startswith(("cto", "deputy:", DECISION_MANAGER, LEGACY_DECISION_MANAGER, "system"))
         or x.answered_by == "decision-engine"
     )]
 
@@ -717,11 +793,13 @@ def decision_centre(
     failed_tasks = [t for t in tasks if t.status == "failed"]
     running_agents = db.query(Agent).filter(Agent.status == "working").count()
 
-    owner = "cto" if cto_available(db) else "approval-manager"
+    owner = "cto" if cto_available(db) else DECISION_MANAGER
 
     return {
         "cto": _agent_status(db, "cto"),
-        "approval_manager": _agent_status(db, "approval-manager"),
+        "decision_manager": _agent_status(db, DECISION_MANAGER),
+        # Kept for older clients. The role is the Decision Manager now.
+        "approval_manager": _agent_status(db, DECISION_MANAGER),
         "current_decision_owner": owner,
         "autonomous_execution": {
             "enabled": True,
@@ -731,7 +809,7 @@ def decision_centre(
             "failed_tasks": len(failed_tasks),
             "open_questions": len(open_questions),
             "cto_available": cto_available(db),
-            "deputy_cto_agent_key": governance.get("deputy_cto_agent_key", "approval-manager"),
+            "deputy_cto_agent_key": governance.get("deputy_cto_agent_key", DECISION_MANAGER),
         },
         "counts": {
             "pending_questions": len(open_questions),

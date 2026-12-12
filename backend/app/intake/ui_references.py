@@ -1,15 +1,8 @@
-"""UI reference image extraction, preservation and inventory.
+"""UI reference image extraction, inventory and mapping for GitHub-synced repos.
 
-Requirement documents frequently embed screenshots, UI mockups, wireframes and
-design-reference images. This module makes sure those images are **never**
-ignored:
-
-* embedded images are extracted from DOCX/PDF requirement documents,
-* directly uploaded images are preserved,
-* every image is recorded in a machine-readable manifest, and
-* agent-facing inventory + image-to-page mapping documents are maintained.
-
-Original files are never overwritten; duplicates get a numeric suffix.
+The repository is the source of truth. Images are discovered in the cloned
+workspace (docs/, root, or anywhere) and inventoried for agent analysis.
+DOCX/PDF documents in the repo get their embedded images extracted once.
 """
 
 from __future__ import annotations
@@ -35,8 +28,8 @@ INVENTORY_HEADER = """# UI Reference Inventory
 > frontend implementation. Reference images are **not decorative attachments**.
 > Do not replace detailed references with generic dashboard templates. Keep the
 > original images unchanged.
->
-> This file is generated automatically when requirement documents are uploaded.
+
+> This file is generated when the repository is analysed.
 > Complete the image-to-page mapping in `ui-reference-map.md` before frontend
 > work begins, then produce the page structure, component inventory, design
 > system, interaction and responsive specifications under `design/`.
@@ -55,10 +48,6 @@ recorded assumption.
 """
 
 
-# ---------------------------------------------------------------------------
-# helpers
-# ---------------------------------------------------------------------------
-
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -70,7 +59,6 @@ def _safe_name(name: str) -> str:
 
 
 def _unique(path: Path) -> Path:
-    """Return ``path`` or ``stem-2.suffix``/``stem-3.suffix`` if it exists."""
     if not path.exists():
         return path
     stem, suffix = path.stem, path.suffix
@@ -98,7 +86,7 @@ def manifest_path(ws: Path) -> Path:
 
 
 def list_reference_images(ws: Path) -> list[Path]:
-    """Every image stored under ``requirements/`` (preserved originals)."""
+    """Images under requirements/ in the workspace (repo checkout)."""
     req = ws / "requirements"
     if not req.is_dir():
         return []
@@ -109,17 +97,28 @@ def list_reference_images(ws: Path) -> list[Path]:
     return found
 
 
-# ---------------------------------------------------------------------------
-# extraction
-# ---------------------------------------------------------------------------
+def list_workspace_images(ws: Path) -> list[Path]:
+    """All images anywhere under the workspace (repo docs/, root, design/)."""
+    if not ws.is_dir():
+        return []
+    found: list[Path] = []
+    for path in sorted(ws.rglob("*")):
+        if path.is_file() and path.suffix.lower() in IMAGE_EXTS:
+            # skip the generated references dir to avoid double-counting
+            try:
+                path.resolve().relative_to(references_root(ws).resolve())
+                continue
+            except ValueError:
+                pass
+            found.append(path)
+    return found
+
 
 def extract_docx_images(stem: str, raw: bytes, ws: Path) -> list[dict]:
     """Extract embedded ``word/media/*`` images from a DOCX payload."""
     out: list[dict] = []
     dest = references_root(ws) / _safe_name(stem)
     if dest.is_dir() and any(p.is_file() for p in dest.iterdir()):
-        # Already extracted once; rescan discovers these files from disk. This
-        # keeps repeated scans from creating duplicate copies.
         return []
     try:
         with zipfile.ZipFile(io.BytesIO(raw)) as zf:
@@ -153,7 +152,7 @@ def extract_pdf_images(stem: str, raw: bytes, ws: Path) -> list[dict]:
         for page_no, page in enumerate(reader.pages, start=1):
             try:
                 images = list(getattr(page, "images", []) or [])
-            except Exception:  # noqa: BLE001 — image decoding must never break intake
+            except Exception:  # noqa: BLE001
                 images = []
             for index, image in enumerate(images, start=1):
                 data = getattr(image, "data", None)
@@ -185,18 +184,8 @@ def extract_embedded_images(filename: str, raw: bytes, ws: Path) -> list[dict]:
     return []
 
 
-def save_uploaded_image(filename: str, raw: bytes, ws: Path) -> dict:
-    """Preserve a directly uploaded image under ``requirements/images/uploads``."""
-    dest = references_root(ws) / "uploads"
-    dest.mkdir(parents=True, exist_ok=True)
-    target = _unique(dest / _safe_name(filename))
-    target.write_bytes(raw)
-    return {"path": _rel(target, ws), "origin": "uploaded",
-            "source": f"upload:{_safe_name(filename)}", "bytes": len(raw)}
-
-
 def scan_workspace_references(ws: Path) -> list[dict]:
-    """Discover image files already on disk, including embedded document images."""
+    """Discover reference images in the workspace (repo + extracted)."""
     items: list[dict] = []
     seen: set[str] = set()
 
@@ -208,33 +197,38 @@ def scan_workspace_references(ws: Path) -> list[dict]:
         items.append({"path": rel, "origin": "workspace",
                       "source": _source_for(path, ws), "bytes": path.stat().st_size})
 
-    req = ws / "requirements"
-    if req.is_dir():
-        for doc in sorted(req.iterdir()):
-            if not doc.is_file() or doc.suffix.lower() not in (".docx", ".doc", ".pdf"):
-                continue
-            try:
-                raw = doc.read_bytes()
-            except OSError:
-                continue
-            for item in extract_embedded_images(doc.name, raw, ws):
-                if item["path"] not in seen:
-                    seen.add(item["path"])
-                    items.append(item)
+    for path in list_workspace_images(ws):
+        rel = _rel(path, ws)
+        if rel in seen:
+            continue
+        seen.add(rel)
+        items.append({"path": rel, "origin": "repository",
+                      "source": _source_for(path, ws), "bytes": path.stat().st_size})
+
+    # Embedded images from DOCX/PDF docs found anywhere in the workspace.
+    for path in sorted(ws.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in (".docx", ".doc", ".pdf"):
+            continue
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        for item in extract_embedded_images(path.name, raw, ws):
+            if item["path"] not in seen:
+                seen.add(item["path"])
+                items.append(item)
     return items
 
 
 def _source_for(path: Path, ws: Path) -> str:
-    parts = path.relative_to(ws).as_posix().split("/")
-    # requirements/images/<doc-stem>/file -> name the source document
-    if len(parts) >= 4 and parts[2] not in ("uploads",):
+    try:
+        parts = path.relative_to(ws).as_posix().split("/")
+    except ValueError:
+        return "workspace"
+    if len(parts) >= 4 and parts[0] == "requirements" and parts[1] == "images":
         return f"requirements/{parts[2]}"
-    return "requirements"
+    return "repository"
 
-
-# ---------------------------------------------------------------------------
-# manifest + inventory
-# ---------------------------------------------------------------------------
 
 def load_manifest(ws: Path) -> dict:
     path = manifest_path(ws)
@@ -278,8 +272,8 @@ def sync_references(ws: Path, items: Iterable[dict]) -> dict:
         row = {
             "id": f"R-{next_id:02d}",
             "path": rel,
-            "origin": item.get("origin") or "workspace",
-            "source": item.get("source") or "requirements",
+            "origin": item.get("origin") or "repository",
+            "source": item.get("source") or "repository",
             "bytes": item.get("bytes"),
             "added_at": _now_ms(),
         }
@@ -339,7 +333,6 @@ def _ensure_mapping(ws: Path, rows: list[dict]) -> None:
         )
         path.write_text(MAPPING_TEMPLATE.format(rows=table), encoding="utf-8", newline="\n")
         return
-    # Never overwrite completed mapping work; append only genuinely new rows.
     existing = path.read_text(encoding="utf-8", errors="replace")
     missing = [r for r in rows if str(r.get("path")) not in existing]
     if not missing:

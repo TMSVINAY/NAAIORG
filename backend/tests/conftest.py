@@ -10,6 +10,8 @@ import os
 import pathlib
 import sys
 import tempfile
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
 
 _TMP = pathlib.Path(tempfile.mkdtemp(prefix="orch-test-"))
 os.environ["ORCH_DB_PATH"] = str(_TMP / "orchestrator.db")
@@ -40,35 +42,62 @@ def tmp_root() -> pathlib.Path:
 
 
 @pytest.fixture(scope="session")
-def app():
+def app() -> Any:
     from app.main import create_app
 
     application = create_app()
     return application
 
 
-def login(client: TestClient, email: str = CEO_EMAIL, password: str = CEO_PASSWORD):
+def login(client: TestClient, email: str = CEO_EMAIL, password: str = CEO_PASSWORD) -> Any:
     resp = client.post("/api/auth/login", json={"email": email, "password": password})
     assert resp.status_code == 200, resp.text
     return resp
 
 
 @pytest.fixture(scope="session")
-def client(app):
+def client(app: Any) -> Any:
     with TestClient(app) as test_client:
         login(test_client)
         yield test_client
 
 
 @pytest.fixture()
-def anon(app, client):
+def anon(app: Any, client: Any) -> Any:
     """Unauthenticated client with an isolated cookie jar; app is already started."""
     return TestClient(app)
 
 
 @pytest.fixture()
-def db():
-    from app.db import db_session, init_db
-    init_db()
-    with db_session() as session:
+def db() -> Generator[Session, None, None]:
+    """Isolated database per test using nested transaction isolation.
+    
+    Each test starts a nested transaction that is rolled back after the test completes,
+    preventing concurrent write conflicts with SQLite.
+    """
+    from app.db import init_db, db_session, engine, Base, get_settings
+    import app.db
+    
+    # Begin a nested transaction
+    connection = engine.connect()
+    nested_tx = connection.begin_nested()
+    
+    # Session scoped to this connection
+    session_local = sessionmaker(bind=connection, autoflush=False, expire_on_commit=False, future=True)
+    session = session_local()
+    
+    # Begin a full transaction
+    session.begin()
+    
+    try:
+        init_db()
         yield session
+        # Rollback the transaction to clean up
+        session.rollback()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+        nested_tx.rollback()
+        connection.close()

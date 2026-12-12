@@ -120,46 +120,58 @@ def test_routine_rule_can_be_disabled_and_fails_closed_to_cto(client):
 def test_phase1_executives_endpoint(client):
     body = client.get("/api/org/executives").json()
     keys = {e["agent_key"] for e in body}
-    assert {
-        "chief-ai-officer", "chief-of-staff", "coo", "cto", "cfo",
-        "chro", "cmo", "cso", "ciso", "cpo",
-    } <= keys
+    assert {"cto", "decision-manager", "chief-ai-officer"} <= keys
     for exec_ in body:
         assert exec_["executive_role"]
         for kpi in exec_.get("kpis", []):
             assert kpi["source"] == "not configured"
 
 
-def test_phase1_new_departments_have_heads(client):
+def test_compact_departments_have_heads(client):
     depts = {d["key"]: d for d in client.get("/api/org/departments").json()}
     expected = {
-        "rd": "head-of-rd",
-        "finance": "cfo",
-        "hr": "chro",
-        "marketing": "cmo",
-        "sales": "cso",
-        "customer_support": "head-of-customer-support",
-        "data_analytics": "head-of-data-analytics",
-        "legal": "general-counsel",
-        "strategy": "chief-of-staff",
-        "innovation": "head-of-innovation",
+        "executive": "cto",
+        "product": "product-manager",
+        "architecture": "solution-architect",
+        "engineering": "engineering-manager",
+        "qa": "qa-engineer",
+        "security": "security-engineer",
+        "devops": "devops-engineer",
+        "delivery": "release-manager",
     }
+    assert set(depts) == set(expected)
     for key, head in expected.items():
         assert depts[key]["head_agent_key"] == head
         assert depts[key]["manager_name"]
         assert depts[key]["agent_count"] >= 1
 
 
-def test_phase1_original_35_agents_preserved(client):
-    from app.org.catalog import AGENTS
+def test_retired_agent_keys_resolve_and_keep_history(client):
+    """Every old key resolves to a current agent; retired rows never receive work."""
+    from app.org.catalog import AGENTS, ALIASES, AGENT_BY_KEY
 
-    original = [a for a in AGENTS if not a.phase1]
-    assert len(original) == 35
-    body = {a["agent_key"]: a for a in client.get("/api/org/agents").json()}
-    for spec in original:
-        row = body[spec.key]
-        assert row["level"] == spec.level
-        assert row["model_tier"] == spec.tier
-        assert row["model_id"] == spec.model_id
-        assert row["write_scope"] == spec.write_scope
-        assert row["responsibilities"] == spec.responsibilities
+    assert len(AGENTS) == 15
+    for old, new in ALIASES.items():
+        assert new in AGENT_BY_KEY, f"{old} resolves to missing agent {new}"
+    body = client.get("/api/org/agents", params={"include_retired": True}).json()
+    active = {a["agent_key"] for a in body if a["status"] != "retired"}
+    assert active == {a.key for a in AGENTS}
+
+    # A retired row keeps its history and cannot be edited or assigned.
+    from app.models import Agent, new_id
+
+    with db_session() as db:
+        db.add(Agent(id=new_id("agt"), agent_key="legacy-writer", name="Legacy Writer",
+                     status="retired"))
+        db.commit()
+    try:
+        retired = client.get("/api/org/agents/legacy-writer")
+        assert retired.status_code == 200
+        rejected = client.patch("/api/org/agents/legacy-writer", json={"steps_limit": 25})
+        assert rejected.status_code == 409
+    finally:
+        with db_session() as db:
+            row = db.query(Agent).filter_by(agent_key="legacy-writer").first()
+            if row is not None:
+                db.delete(row)
+                db.commit()

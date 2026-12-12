@@ -400,13 +400,133 @@ def clone_repository(repo_url: str, dest: Path, branch: Optional[str] = None,
 
 def ensure_repo_checkout(project_workspace: Path, repo_url: str,
                         default_branch: Optional[str] = None,
-                        token: Optional[str] = None) -> Path:
-    """Clone repo into workspace/repo if missing. Returns repo path."""
+                        token: Optional[str] = None,
+                        commit_sha: Optional[str] = None,
+                        lock_timeout_s: float = 60.0) -> Path:
+    """Clone or safely refresh workspace/repo and pin it to one commit.
+
+    Safety contract (never destroys user work):
+      * an ``.git`` directory that is not a valid repo is an error, not a
+        silent re-clone;
+      * the existing remote ``origin`` URL must match ``repo_url``;
+      * a dirty working tree (uncommitted changes) stops the sync with a
+        conflict error before any fetch/checkout — no reset, no stash, no
+        forced checkout;
+      * a per-checkout lock file serialises concurrent syncs;
+      * when ``commit_sha`` is given the checkout is detached at that exact
+        commit and HEAD is verified; otherwise the configured branch is
+        checked out and fast-forwarded to ``origin/<branch>``.
+    Returns the repo path.
+    """
+    ref = parse_repo_url(repo_url)
+    if token is None:
+        token = get_github_token()
     repo_dir = project_workspace / "repo"
+    lock_path = project_workspace / ".repo-sync.lock"
+    # Serialise concurrent syncs for this workspace (file lock, best effort).
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    import time as _time
+
+    deadline = _time.time() + lock_timeout_s
+    lock_fd = None
+    while lock_fd is None:
+        try:
+            lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            if _time.time() > deadline:
+                raise GitHubError(
+                    "Another repository synchronization for this project is "
+                    "already running; try again once it finishes.")
+            _time.sleep(0.25)
+    try:
+        return _ensure_repo_checkout_locked(
+            repo_dir, ref, default_branch, token=token, commit_sha=commit_sha)
+    finally:
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+        try:
+            lock_path.unlink()
+        except OSError:
+            pass
+
+
+def _ensure_repo_checkout_locked(repo_dir: Path, ref: RepoRef,
+                                 default_branch: Optional[str],
+                                 token: Optional[str],
+                                 commit_sha: Optional[str]) -> Path:
     if repo_dir.exists() and (repo_dir / ".git").exists():
+        # Existing checkout: validate it before touching anything.
+        remote = _run_git(["remote", "get-url", "origin"], cwd=repo_dir, token=token)
+        if remote.returncode != 0:
+            raise GitHubError("Existing repository checkout has no 'origin' remote; "
+                              "refusing to modify it.")
+        existing = (remote.stdout or "").strip()
+        try:
+            existing_ref = parse_repo_url(existing)
+        except GitHubError:
+            existing_ref = None
+        if existing_ref is None or existing_ref.full_name != ref.full_name:
+            raise GitHubError(
+                f"Existing checkout remote '{_redact(existing, token)}' does not "
+                f"match the configured repository '{ref.full_name}'; refusing to modify it.")
+        status = working_tree_status(repo_dir, token=token)
+        if not status["clean"]:
+            raise GitHubError(
+                "Repository has uncommitted local changes; synchronization stopped "
+                "to avoid overwriting them. Commit or discard those changes yourself, "
+                "then sync again.")
+        fetch = _run_git(["fetch", "origin", "--prune"], cwd=repo_dir, token=token)
+        if fetch.returncode != 0:
+            raise GitHubError("Git fetch failed: " + _redact(
+                (fetch.stderr or fetch.stdout or "").strip(), token)[:500])
+        if commit_sha:
+            target = commit_sha
+            verify = _run_git(["cat-file", "-e", f"{target}^{{commit}}"],
+                              cwd=repo_dir, token=token)
+            if verify.returncode != 0:
+                raise GitHubError(f"Pinned commit {commit_sha[:12]} is not present "
+                                  "in the local clone after fetch.")
+            chk = _run_git(["checkout", "--detach", target], cwd=repo_dir, token=token)
+            if chk.returncode != 0:
+                raise GitHubError("Git checkout of the pinned commit failed: " + _redact(
+                    (chk.stderr or chk.stdout or "").strip(), token)[:500])
+        elif default_branch:
+            chk = _run_git(["checkout", default_branch], cwd=repo_dir, token=token)
+            if chk.returncode != 0:
+                chk = _run_git(["checkout", "-B", default_branch, f"origin/{default_branch}"],
+                               cwd=repo_dir, token=token)
+            if chk.returncode != 0:
+                raise GitHubError("Git checkout of the configured branch failed: " + _redact(
+                    (chk.stderr or chk.stdout or "").strip(), token)[:500])
+            ff = _run_git(["merge", "--ff-only", f"origin/{default_branch}"],
+                          cwd=repo_dir, token=token)
+            if ff.returncode != 0:
+                raise GitHubError("Repository branch has diverged from origin; fast-forward "
+                                  "only, refusing to overwrite local history: " + _redact(
+                                      (ff.stderr or ff.stdout or "").strip(), token)[:500])
+        head_sha = _latest_head_sha(repo_dir, token=token)
+        if commit_sha and head_sha and head_sha != commit_sha:
+            raise GitHubError("Checkout did not land on the pinned commit "
+                              f"(HEAD={head_sha[:12]}, expected {commit_sha[:12]}).")
         return repo_dir
-    clone_repository(repo_url, repo_dir, branch=default_branch, token=token)
+    # No usable checkout yet: clone at the requested branch / pinned commit.
+    clone_repository(ref.url, repo_dir, branch=default_branch, token=token)
+    if commit_sha:
+        chk = _run_git(["checkout", "--detach", commit_sha], cwd=repo_dir, token=token)
+        if chk.returncode != 0:
+            raise GitHubError("Git checkout of the pinned commit failed: " + _redact(
+                (chk.stderr or chk.stdout or "").strip(), token)[:500])
     return repo_dir
+
+
+def _latest_head_sha(repo_dir: Path, token: Optional[str] = None) -> Optional[str]:
+    proc = _run_git(["rev-parse", "HEAD"], cwd=repo_dir, token=token)
+    if proc.returncode != 0:
+        return None
+    val = (proc.stdout or "").strip()
+    return val or None
 
 
 def create_branch(repo_dir: Path, branch_name: str, base: Optional[str] = None,
@@ -467,9 +587,11 @@ def create_pull_request(repo_url: str, title: str, head: str, base: str, body: s
     return {"number": data.get("number"), "url": data.get("html_url"), "state": data.get("state")}
 
 
-def get_repo_activity(repo_url: str, limit: int = 10) -> dict[str, Any]:
+def get_repo_activity(repo_url: str, limit: int = 10,
+                      token: Optional[str] = None) -> dict[str, Any]:
     ref = parse_repo_url(repo_url)
-    token = get_github_token()
+    if token is None:
+        token = get_github_token()
     commits = []
     prs = []
     c = _request("GET", f"/repos/{ref.owner}/{ref.name}/commits?per_page={limit}", token)

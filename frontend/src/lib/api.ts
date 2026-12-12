@@ -108,15 +108,14 @@ export const verifyGitHubRepo = (repository_url: string, branch?: string | null)
   post("/api/github/verify", branch ? { repository_url, branch } : { repository_url });
 export const getProjectGitHub = (projectId: string, refresh = false) =>
   get(`/api/projects/${projectId}/github${refresh ? "?refresh=true" : ""}`);
-export const uploadDocuments = (projectId: string, files: File[]) => {
-  const fd = new FormData();
-  for (const f of files) fd.append("files", f, f.name);
-  return api(`/api/projects/${projectId}/documents`, { method: "POST", body: fd, isForm: true });
-};
-export const getDocuments = (projectId: string) => get<any[]>(`/api/projects/${projectId}/documents`);
+
 export const getRequirements = (projectId: string) => get(`/api/projects/${projectId}/requirements`);
 export const getRequirementCoverage = (projectId: string) => get(`/api/projects/${projectId}/requirements/coverage`);
 export const submitProject = (projectId: string) => post(`/api/projects/${projectId}/submit`, {});
+export const startPhase = (projectId: string, phaseNumber: number) =>
+  post(`/api/projects/${projectId}/phases/${phaseNumber}/start`, {});
+export const completePhase = (projectId: string, phaseNumber: number) =>
+  post(`/api/projects/${projectId}/phases/${phaseNumber}/complete`, {});
 export const pauseProject = (projectId: string) => post(`/api/projects/${projectId}/pause`, {});
 export const resumeProject = (projectId: string) => post(`/api/projects/${projectId}/resume`, {});
 export const deleteProject = (projectId: string, deleteWorkspace = true) =>

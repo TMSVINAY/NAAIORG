@@ -18,6 +18,11 @@
   },
   "permissions": [
     {
+      "action": "edit",
+      "resource": "**",
+      "effect": "ask"
+    },
+    {
       "action": "external_directory",
       "resource": "*",
       "effect": "deny"
@@ -25,6 +30,21 @@
     {
       "action": "shell",
       "resource": "git push *",
+      "effect": "deny"
+    },
+    {
+      "action": "edit",
+      "resource": ".opencode/**",
+      "effect": "deny"
+    },
+    {
+      "action": "edit",
+      "resource": "opencode.jsonc",
+      "effect": "deny"
+    },
+    {
+      "action": "edit",
+      "resource": "AGENTS.md",
       "effect": "deny"
     },
     {
