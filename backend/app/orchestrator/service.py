@@ -816,14 +816,10 @@ def _advance_project(db: Session, project: Project) -> None:
         return
 
     if stage.next_key is None:
-        blockers = _completion_blockers(db, project)
-        if blockers:
-            log.info("project %s not complete yet: %s", project.id, "; ".join(blockers[:5]))
-            return
-        _goto(db, project, "completed", stage.key)
+        _complete_project(db, project)
         return
 
-    _goto(db, project, stage.next_key, stage.key)
+    _advance_stage(db, project, stage.next_key, stage.key)
 
 
 def _stage_complete(db: Session, project: Project, stage) -> bool:
@@ -1045,41 +1041,58 @@ def _critical_findings(project: Project) -> bool:
     return False
 
 
-def _goto(db: Session, project: Project, next_key: str, from_key: str) -> None:
-    if next_key == "completed":
-        project.status = "completed"
-        project.progress_pct = 100
-        project.phase_started_at = now_ms()
-        emit(db, "project.completed", f"Project {project.name} completed", project_id=project.id,
-             commit=False)
-        audit(db, "project.completed", entity_type="project", entity_id=project.id, commit=False)
-        notify_major(
-            db,
-            event_key=f"project.completed:{project.id}",
-            category="project",
-            title=f"Project completed: {project.name}"[:200],
-            body="All phases, tests, security and release checks passed.",
-            project_id=project.id,
-            href=f"/projects/{project.id}",
-            commit=False,
-        )
-    else:
-        _set_status(db, project, next_key)
-        created = create_stage_tasks(db, project, next_key)
-        emit(db, "stage.advanced", f"Stage {from_key} -> {next_key} ({len(created)} tasks)",
-             project_id=project.id, payload={"from": from_key, "to": next_key}, commit=False)
-        from_label = STAGE_BY_KEY[from_key].label if from_key in STAGE_BY_KEY else from_key
-        next_label = STAGE_BY_KEY[next_key].label if next_key in STAGE_BY_KEY else next_key
-        notify_major(
-            db,
-            event_key=f"project.phase:{project.id}:{from_key}",
-            category="project",
-            title=f"Phase complete: {from_label}"[:200],
-            body=f"Project {project.name} advanced to {next_label}.",
-            project_id=project.id,
-            href=f"/projects/{project.id}",
-            commit=False,
-        )
+def _complete_project(db: Session, project: Project) -> bool:
+    """The only code path that may mark a project as completed.
+
+    The completion gate runs here, inside the writer, so no caller can skip it.
+    Returns True when the project is completed.
+    """
+    if project.status == "completed":
+        return True
+    blockers = _completion_blockers(db, project)
+    if blockers:
+        log.info("project %s not complete yet: %s", project.id, "; ".join(blockers[:5]))
+        return False
+    project.status = "completed"
+    project.progress_pct = 100
+    project.phase_started_at = now_ms()
+    emit(db, "project.completed", f"Project {project.name} completed", project_id=project.id,
+         commit=False)
+    audit(db, "project.completed", entity_type="project", entity_id=project.id, commit=False)
+    notify_major(
+        db,
+        event_key=f"project.completed:{project.id}",
+        category="project",
+        title=f"Project completed: {project.name}"[:200],
+        body="All phases, tests, security and release checks passed.",
+        project_id=project.id,
+        href=f"/projects/{project.id}",
+        commit=False,
+    )
+    db.commit()
+    return True
+
+
+def _advance_stage(db: Session, project: Project, next_key: str, from_key: str) -> None:
+    """Move to the next live stage. 'completed' is not a stage key."""
+    if next_key not in STAGE_BY_KEY:
+        raise ValueError(f"unknown stage: {next_key}")
+    _set_status(db, project, next_key)
+    created = create_stage_tasks(db, project, next_key)
+    emit(db, "stage.advanced", f"Stage {from_key} -> {next_key} ({len(created)} tasks)",
+         project_id=project.id, payload={"from": from_key, "to": next_key}, commit=False)
+    from_label = STAGE_BY_KEY[from_key].label if from_key in STAGE_BY_KEY else from_key
+    next_label = STAGE_BY_KEY[next_key].label
+    notify_major(
+        db,
+        event_key=f"project.phase:{project.id}:{from_key}",
+        category="project",
+        title=f"Phase complete: {from_label}"[:200],
+        body=f"Project {project.name} advanced to {next_label}.",
+        project_id=project.id,
+        href=f"/projects/{project.id}",
+        commit=False,
+    )
     db.commit()
 
 
