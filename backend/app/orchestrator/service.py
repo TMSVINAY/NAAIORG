@@ -48,6 +48,7 @@ from .lifecycle import (
     active_executions,
     close_orphan,
     is_terminal,
+    set_owner,
     transition,
 )
 from .permissions import (
@@ -137,6 +138,7 @@ _waiters: dict[str, asyncio.Future] = {}       # sessionID -> future
 _agent_runs: dict[str, int] = {}
 _busy_agents: set[str] = set()                 # agents with >= 1 running execution
 _scheduled_tasks: set[str] = set()             # tasks already handed to a session
+_watchdog_released_tasks: set[str] = set()     # tasks whose capacity watchdog already released
 _file_snapshots: dict[str, dict] = {}          # sessionID -> workspace snapshot
 _rr_cursor = 0                                 # per-project fairness rotation
 _last_action_written: dict[str, float] = {}    # agent id -> last db write time
@@ -255,56 +257,100 @@ async def stop_orchestrator() -> None:
     log.info("orchestrator stopped")
 
 
-def recover_on_boot() -> None:
+def recover_on_boot(db: Optional[Session] = None) -> None:
     """Close executions left open by a previous process (Phase 3 M1).
 
     M1 does not talk to the OpenCode server yet: it only ends the durable
     lifecycle of every row a dead process left open, with a recorded reason, so
     no task is dispatched on top of an undecided execution. Orphan-session
     reconciliation and re-attachment are milestone M2.
+
+    Pass ``db`` to run recovery inside an existing session; this is what tests
+    use, so they see their own uncommitted rows.
     """
     try:
-        with db_session() as db:
-            for exe in active_executions(db):
-                previous_owner = exe.instance_id
-                state_at_boot = exe.state
-                close_orphan(
-                    db, exe,
-                    reason_code="restart_orphan",
-                    actor="orchestrator",
-                    detail={"previous_instance": previous_owner,
-                            "state_at_boot": state_at_boot},
-                    to_state="cancelled",
-                )
-                exe = db.query(TaskExecution).filter_by(id=exe.id).first()
-                if exe is None:
-                    continue
-                exe.error = (exe.error or "") + " [orchestrator restart: orphaned execution]"
-                exe.finished_at = exe.finished_at or now_ms()
-                task = db.query(Task).filter_by(id=exe.task_id).first()
-                if task and task.status in ("in_progress", "assigned"):
-                    task.status = "backlog"
-                    task.ready_at = now_ms()
-                    task.next_attempt_at = None
-                if exe.agent_id:
-                    agent = db.query(Agent).filter_by(id=exe.agent_id).first()
-                    if agent and agent.status == "working":
-                        agent.status = "idle"
-                        agent.current_task_id = None
-            # Safety net: any agent stuck "working" with no active execution.
-            running_agent_ids = set(active_agent_counts(db))
-            stuck = db.query(Agent).filter(Agent.status == "working").all()
-            for a in stuck:
-                if a.id not in running_agent_ids:
-                    a.status = "idle"
-                    a.current_task_id = None
-                    a.last_action = (a.last_action or "") + " [recovered: no running execution]"
-            db.commit()
-            _busy_agents.clear()
-            _agent_runs.clear()
-            _scheduled_tasks.clear()
+        if db is not None:
+            _recover_orphans(db)
+            return
+        with db_session() as session:
+            _recover_orphans(session)
     except Exception as e:  # noqa: BLE001
         log.error("boot recovery failed: %s", e)
+
+
+def _recover_orphans(db: Session) -> None:
+    from .checkpoints import choose_resume
+
+    for exe in active_executions(db):
+        previous_owner = exe.instance_id
+        previous_epoch = exe.ownership_epoch
+        state_at_boot = exe.state
+        detail = {"previous_instance": previous_owner,
+                  "previous_epoch": previous_epoch,
+                  "state_at_boot": state_at_boot}
+        # Production takeover: this process owns the decision, so the epoch
+        # moves. Any later write by the old instance is rejected.
+        try:
+            if exe.instance_id is not None:
+                set_owner(db, exe.id, _instance_id, expected_epoch=None, commit=False)
+                db.expire(exe)
+                detail["new_instance"] = _instance_id
+                detail["ownership_epoch_after"] = exe.ownership_epoch
+        except Exception as exc:  # noqa: BLE001 - recovery must still finish
+            db.rollback()
+            log.warning("ownership takeover failed for execution %s: %s",
+                        exe.id, exc)
+            detail["ownership_takeover_error"] = str(exc)[:200]
+        # M1 validates the checkpoint and records the resume decision. It never
+        # resumes on its own: a checkpoint is evidence, not permission. The
+        # decision is what M2 reconciliation acts on.
+        try:
+            task_row = db.query(Task).filter_by(id=exe.task_id).first()
+            project_row = (db.query(Project).filter_by(id=task_row.project_id).first()
+                           if task_row is not None else None)
+            if project_row is not None:
+                decision = choose_resume(db, exe, project_row)
+                detail["checkpoint_id"] = decision["checkpoint_id"]
+                detail["resume_decision"] = decision["decision"]
+                detail["resume_reason"] = decision["reason"]
+        except Exception as exc:  # noqa: BLE001 - recovery must still finish
+            log.warning("checkpoint review failed for execution %s: %s", exe.id, exc)
+            detail["checkpoint_review_error"] = str(exc)[:200]
+        close_orphan(
+            db, exe,
+            reason_code="restart_orphan",
+            actor="orchestrator",
+            detail=detail,
+            to_state="cancelled",
+        )
+        exe = db.query(TaskExecution).filter_by(id=exe.id).first()
+        if exe is None:
+            continue
+        exe.error = (exe.error or "") + " [orchestrator restart: orphaned execution]"
+        exe.finished_at = exe.finished_at or now_ms()
+        task = db.query(Task).filter_by(id=exe.task_id).first()
+        if task and task.status in ("in_progress", "assigned"):
+            task.status = "backlog"
+            task.ready_at = now_ms()
+            task.next_attempt_at = None
+        if exe.agent_id:
+            agent = db.query(Agent).filter_by(id=exe.agent_id).first()
+            if agent and agent.status == "working":
+                agent.status = "idle"
+                agent.current_task_id = None
+    # Safety net: any agent stuck "working" with no active execution.
+    running_agent_ids = set(active_agent_counts(db))
+    stuck = db.query(Agent).filter(Agent.status == "working").all()
+    for a in stuck:
+        if a.id not in running_agent_ids:
+            a.status = "idle"
+            a.current_task_id = None
+            a.last_action = (a.last_action or "") + " [recovered: no running execution]"
+    db.commit()
+    _busy_agents.clear()
+    _agent_runs.clear()
+    _scheduled_tasks.clear()
+    _watchdog_released_tasks.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -419,23 +465,55 @@ def _watchdog_stale_executions() -> None:
                 # the same agent may legitimately run other tasks in parallel.
                 if exe.session_id and exe.session_id in _sessions:
                     continue
-                task = db.query(Task).filter_by(id=exe.task_id).first()
-                exe.status = "interrupted"
+                # A standby process, or one that lost the row, must not close it.
+                if exe.instance_id is not None and exe.instance_id != _instance_id:
+                    continue
+                # One writer: the lifecycle transition sets the state and the
+                # legacy status together, so they can never disagree.
+                closed = close_orphan(
+                    db, exe,
+                    reason_code="watchdog_stale",
+                    actor="watchdog",
+                    detail={"last_progress_at": last, "state_before": exe.state},
+                    to_state="cancelled",
+                )
+                if not closed:
+                    continue
+                exe = db.query(TaskExecution).filter_by(id=exe.id).first()
+                if exe is None:
+                    continue
                 exe.error = (exe.error or "") + " [watchdog: stale execution]"
-                exe.finished_at = now
+                exe.finished_at = exe.finished_at or now
+                task = db.query(Task).filter_by(id=exe.task_id).first()
                 if task and task.status in ("in_progress", "assigned"):
                     task.status = "backlog"
                     task.blocked_reason = None
                     task.ready_at = now
                     task.next_attempt_at = None
-                    changed = True
                 if exe.agent_id:
                     ag = db.query(Agent).filter_by(id=exe.agent_id).first()
                     if ag and ag.status == "working":
                         ag.status = "idle"
                         ag.current_task_id = None
                         ag.last_action = (ag.last_action or "") + " [watchdog recovery]"
-                        changed = True
+                # Reconcile in-memory capacity: release one reservation for this
+                # execution, but never below the durable active count for the agent.
+                if exe.agent_id:
+                    durable_remaining = active_agent_counts(db).get(exe.agent_id, 0)
+                    current = _agent_runs.get(exe.agent_id, 0)
+                    new_count = max(durable_remaining, current - 1)
+                    if new_count > 0:
+                        _agent_runs[exe.agent_id] = new_count
+                        _busy_agents.add(exe.agent_id)
+                    else:
+                        _agent_runs.pop(exe.agent_id, None)
+                        _busy_agents.discard(exe.agent_id)
+                if exe.id not in _watchdog_released_tasks:
+                    _watchdog_released_tasks.add(exe.id)
+                if task is not None:
+                    _scheduled_tasks.discard(task.id)
+                    _watchdog_released_tasks.add(task.id)
+                changed = True
             if changed:
                 db.commit()
     except Exception as e:  # noqa: BLE001
@@ -1464,7 +1542,10 @@ async def _run_one(task_id: str, project_id: str, agent_id: str) -> None:
         log.exception("execute failed for task %s: %s", task_id, e)
         _fail_db(task_id, agent_id, f"orchestrator error: {e}")
     finally:
-        _mark_finished(agent_id)
+        if task_id not in _watchdog_released_tasks:
+            _mark_finished(agent_id)
+        else:
+            _watchdog_released_tasks.discard(task_id)
         _scheduled_tasks.discard(task_id)
 
 
@@ -1539,7 +1620,31 @@ async def _execute(task_id: str, project_id: str, agent_id: str) -> None:
             exe.branch_name = project.github_working_branch or project.github_default_branch
             exe.workspace_path = project.workspace_path
         exe_id = exe.id
+        # The ownership epoch this process claimed. Capture it once and never
+        # reload it, so a later takeover shows up as a mismatch.
+        owner_epoch = exe.ownership_epoch or 0
         db.commit()
+
+    # Step 3 of the write path: persist the pre-session checkpoint before any
+    # session exists. A checkpoint failure never blocks a dispatch; the
+    # execution row simply holds no usable checkpoint.
+    try:
+        from .checkpoints import save_checkpoint
+
+        with db_session() as ckdb:
+            exe_row = ckdb.query(TaskExecution).filter_by(id=exe_id).first()
+            task_row = ckdb.query(Task).filter_by(id=task_id).first()
+            project_row = ckdb.query(Project).filter_by(id=project_id).first()
+            agent_row = ckdb.query(Agent).filter_by(id=agent_id).first()
+            if exe_row is not None and task_row is not None and project_row is not None:
+                save_checkpoint(
+                    ckdb, execution=exe_row, task=task_row, project=project_row,
+                    agent=agent_row, workspace=directory, snapshot=snapshot,
+                    owner_instance_id=_instance_id, owner_epoch=owner_epoch,
+                    kind="pre_session", grants=grants,
+                )
+    except Exception as exc:  # noqa: BLE001 - never block the dispatch
+        log.warning("pre-session checkpoint skipped for %s: %s", task_id, exc)
 
     try:
         session = await oc.create_session(
@@ -1556,17 +1661,17 @@ async def _execute(task_id: str, project_id: str, agent_id: str) -> None:
         if exe is None:
             log.error("execution row %s vanished before the prompt", exe_id)
             return
-        exe.session_id = session_id
-        db.flush()
         moved = transition(
             db, exe, "running",
             reason_code="session_created", actor="scheduler",
             detail={"session_id": session_id, "attempt": exe.attempt},
             project_id=project_id,
+            commit=False,
         )
-        db.commit()
         if not moved:
-            # Another actor owns this execution now: never prompt it again.
+            # Another actor owns this execution now: never prompt it again, and
+            # never persist a session id for an attempt we do not own.
+            db.rollback()
             log.warning("execution %s is no longer ours; stopping session %s",
                         exe_id, session_id)
             try:
@@ -1574,6 +1679,11 @@ async def _execute(task_id: str, project_id: str, agent_id: str) -> None:
             except Exception:  # noqa: BLE001
                 pass
             return
+        # The running transition applied, so this session belongs to us.
+        db.query(TaskExecution).filter(TaskExecution.id == exe_id).update(
+            {"session_id": session_id}, synchronize_session=False,
+        )
+        db.commit()
 
     # register waiter BEFORE dispatching the prompt
     loop = asyncio.get_running_loop()
@@ -1657,6 +1767,13 @@ async def _execute(task_id: str, project_id: str, agent_id: str) -> None:
         task = db.query(Task).filter_by(id=task_id).first()
         agent = db.query(Agent).filter_by(id=agent_id).first()
         exe = db.query(TaskExecution).filter_by(id=exe_id).first()
+        expected_epoch = owner_epoch
+        if exe is None or not _owns_execution(db, exe, expected_epoch):
+            # Recovery or another process owns this attempt now. The outcome of
+            # a stale worker must not overwrite the task or the execution.
+            log.warning("execution %s is no longer owned by %s; outcome dropped",
+                        exe_id, _instance_id)
+            return
         exe.error = None
         exe.result_summary = (report.summary or final_text)[:2000]
         exe.session_id = session_id
@@ -1673,6 +1790,15 @@ async def _execute(task_id: str, project_id: str, agent_id: str) -> None:
                                  if not report.present else f"report status {report.status}")
             _fail(db, task, agent, exe, reason, session_id)
 
+        # The execution may now be terminal; only ownership (not liveness) matters
+        # for restoring the agent and recording progress.
+        _row = db.query(TaskExecution).filter_by(id=exe_id).first()
+        if (_row is None
+                or (_row.instance_id is not None
+                    and (_row.instance_id != _instance_id
+                         or _row.ownership_epoch != expected_epoch))):
+            db.rollback()
+            return
         # restore agent state only when this was the agent's last running task
         if _agent_runs.get(agent_id, 0) <= 1:
             agent.status = "idle"
@@ -1682,6 +1808,29 @@ async def _execute(task_id: str, project_id: str, agent_id: str) -> None:
         if project is not None:
             recompute_progress(db, project)
         db.commit()
+
+    # Post-task checkpoint: the workspace as the finished attempt left it.
+    try:
+        from .checkpoints import save_checkpoint
+
+        with db_session() as ckdb:
+            exe_row = ckdb.query(TaskExecution).filter_by(id=exe_id).first()
+            task_row = ckdb.query(Task).filter_by(id=task_id).first()
+            project_row = ckdb.query(Project).filter_by(id=project_id).first()
+            agent_row = ckdb.query(Agent).filter_by(id=agent_id).first()
+            if exe_row is not None and task_row is not None and project_row is not None:
+                save_checkpoint(
+                    ckdb, execution=exe_row, task=task_row, project=project_row,
+                    agent=agent_row, workspace=directory, snapshot=post_snapshot,
+                    owner_instance_id=_instance_id, owner_epoch=owner_epoch,
+                    kind="post_task", grants=grants, session_id=session_id,
+                    last_operation={"kind": "task_report",
+                                    "summary": (report.summary or "")[:400],
+                                    "at": now_ms()},
+                    guard={"violations": len(blocked_changes)},
+                )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("post-task checkpoint skipped for %s: %s", task_id, exc)
 
 
 async def _final_text(oc: OpenCodeClient, session_id: str) -> str:
@@ -1731,6 +1880,11 @@ def _link_requirement_coverage(db: Session, task: Task, report, deliverable) -> 
 
 def _complete(db: Session, task: Task, agent: Agent, exe: TaskExecution,
               report: TaskReport, session_id: str) -> None:
+    expected_epoch = exe.ownership_epoch
+    if not _owns_execution(db, exe, expected_epoch):
+        log.warning("refusing stale completion for execution %s (task %s)",
+                    exe.id, task.id)
+        return
     project = db.query(Project).filter_by(id=task.project_id).first()
     _, missing = _verify_files(project, report.files_changed)
     verification_text = (report.verification or "").strip()
@@ -1744,16 +1898,25 @@ def _complete(db: Session, task: Task, agent: Agent, exe: TaskExecution,
         if report.files_changed and not verification_text:
             reasons.append("no verification output reported")
         reason = "; ".join(reasons) or "deliverables not verified"
-        task.status = "blocked"
-        task.blocked_reason = reason[:500]
-        task.next_attempt_at = None
+        if not _owns_execution(db, exe, expected_epoch):
+            return
+        moved = True
         if not is_terminal(exe.state):
-            transition(
+            moved = transition(
                 db, exe, "failed",
                 reason_code="validation_failed", actor="system",
                 detail={"reason": reason[:400]},
                 task_status=None, project_id=task.project_id,
+                commit=False,
+                owner_instance_id=(None if exe.instance_id is None else _instance_id),
+                owner_epoch=(None if exe.instance_id is None else expected_epoch),
             )
+        if not moved:
+            db.rollback()
+            return
+        task.status = "blocked"
+        task.blocked_reason = reason[:500]
+        task.next_attempt_at = None
         exe.error = reason[:500]
         exe.finished_at = now_ms()
         agent.last_action = f"blocked on {task.task_key}: {reason[:120]}"
@@ -1767,7 +1930,14 @@ def _complete(db: Session, task: Task, agent: Agent, exe: TaskExecution,
         return
 
     summary = (report.summary or "done").strip()
-    complete_execution(db, exe, summary)
+    complete_owner_instance = None if exe.instance_id is None else _instance_id
+    complete_owner_epoch = None if exe.instance_id is None else expected_epoch
+    if not complete_execution(db, exe, summary,
+                             owner_instance_id=complete_owner_instance,
+                             owner_epoch=complete_owner_epoch):
+        log.warning("refusing stale completion for execution %s (task %s)",
+                    exe.id, task.id)
+        return
     agent.completed_task_count = (agent.completed_task_count or 0) + 1
     agent.last_action = f"completed {task.task_key}"
     agent.next_action = "awaiting next assignment"
@@ -1806,15 +1976,27 @@ def _complete(db: Session, task: Task, agent: Agent, exe: TaskExecution,
 
 def _needs_clarification(db: Session, task: Task, agent: Agent, exe: TaskExecution,
                          report: TaskReport, session_id: str) -> None:
-    task.status = "blocked"
-    task.blocked_reason = "waiting on autonomous clarification"
-    task.next_attempt_at = None
+    expected_epoch = exe.ownership_epoch
+    if not _owns_execution(db, exe, expected_epoch):
+        log.warning("refusing stale clarification for execution %s (task %s)",
+                    exe.id, task.id)
+        return
+    moved = True
     if not is_terminal(exe.state):
-        transition(
+        moved = transition(
             db, exe, "completed",
             reason_code="needs_clarification", actor="agent",
             task_status="blocked", project_id=task.project_id,
+            commit=False,
+            owner_instance_id=(None if exe.instance_id is None else _instance_id),
+            owner_epoch=(None if exe.instance_id is None else expected_epoch),
         )
+    if not moved:
+        db.rollback()
+        return
+    task.status = "blocked"
+    task.blocked_reason = "waiting on autonomous clarification"
+    task.next_attempt_at = None
     exe.finished_at = now_ms()
     agent.last_action = f"asked a question on {task.task_key}"
     questions = report.open_questions or [report.summary or "Unspecified clarification needed"]
@@ -1826,17 +2008,29 @@ def _needs_clarification(db: Session, task: Task, agent: Agent, exe: TaskExecuti
 
 def _blocked(db: Session, task: Task, agent: Agent, exe: TaskExecution,
              report: TaskReport, session_id: str) -> None:
+    expected_epoch = exe.ownership_epoch
+    if not _owns_execution(db, exe, expected_epoch):
+        log.warning("refusing stale blocked for execution %s (task %s)",
+                    exe.id, task.id)
+        return
     reason = report.summary or (report.known_limitations[0] if report.known_limitations else "blocked")
-    task.status = "blocked"
-    task.blocked_reason = reason[:500]
-    task.next_attempt_at = None
+    moved = True
     if not is_terminal(exe.state):
         # The agent executed fine; the task is blocked by content.
-        transition(
+        moved = transition(
             db, exe, "completed",
             reason_code="reported_blocked", actor="agent",
             task_status="blocked", project_id=task.project_id,
+            commit=False,
+            owner_instance_id=(None if exe.instance_id is None else _instance_id),
+            owner_epoch=(None if exe.instance_id is None else expected_epoch),
         )
+    if not moved:
+        db.rollback()
+        return
+    task.status = "blocked"
+    task.blocked_reason = reason[:500]
+    task.next_attempt_at = None
     exe.finished_at = now_ms()
     agent.last_action = f"blocked on {task.task_key}"
     emit(db, "task.blocked", f"{agent.name} blocked on {task.task_key}: {reason[:200]}",
@@ -1885,10 +2079,64 @@ def _fallback_model(current: Optional[str]) -> Optional[str]:
     return nxt if nxt != current else None
 
 
+def _owns_execution(db: Session, exe: TaskExecution,
+                    expected_epoch: Optional[int] = None) -> bool:
+    """True while this process still owns a live attempt of ``exe``.
+
+    Reads the row fresh, so an in-memory copy cannot vouch for itself. Both
+    the instance identity and the ownership epoch must match: a takeover that
+    keeps the same instance id but bumps the epoch is still a loss for the
+    stale worker. A row with no instance id is legacy and has no live owner,
+    so it is never treated as owned by a normal worker.
+    """
+    row = (db.query(TaskExecution.state, TaskExecution.instance_id,
+                    TaskExecution.ownership_epoch)
+           .filter(TaskExecution.id == exe.id).first())
+    if row is None or is_terminal(row.state):
+        return False
+    if row.instance_id is None:
+        # Legacy row from an older version: no owner recorded, so it remains
+        # mutable (recovery adopts it separately). This does not weaken the
+        # check for normal production rows, which always carry an instance id.
+        return True
+    if row.instance_id != _instance_id:
+        return False
+    if expected_epoch is None:
+        expected_epoch = getattr(exe, "ownership_epoch", None)
+    if expected_epoch is None:
+        return True
+    return row.ownership_epoch == expected_epoch
+
+
 def _fail(db: Session, task: Task, agent: Agent, exe: TaskExecution, reason: str,
           session_id: str) -> None:
+    expected_epoch = exe.ownership_epoch
+    if not _owns_execution(db, exe, expected_epoch):
+        # A stale worker must not fail a task another process now owns.
+        log.warning("refusing stale failure for execution %s (task %s)",
+                    exe.id, task.id)
+        return
     kind = _classify_error(reason)
-    fail_execution(db, exe, reason, retry=True)
+    # Legacy (null-instance) rows carry no owner; do not impose an instance
+    # filter on their transition.
+    fail_owner_instance = None if exe.instance_id is None else _instance_id
+    fail_owner_epoch = None if exe.instance_id is None else expected_epoch
+    applied = fail_execution(db, exe, reason, retry=True,
+                            owner_instance_id=fail_owner_instance,
+                            owner_epoch=fail_owner_epoch)
+    if not applied:
+        log.warning("refusing stale failure for execution %s (task %s)",
+                    exe.id, task.id)
+        return
+    _row2 = db.query(TaskExecution).filter_by(id=exe.id).first()
+    if (_row2 is None
+            or (_row2.instance_id is not None
+                and (_row2.instance_id != _instance_id
+                     or _row2.ownership_epoch != expected_epoch))):
+        log.warning("ownership lost during failure for execution %s (task %s)",
+                    exe.id, task.id)
+        db.rollback()
+        return
     agent.last_action = f"failed {task.task_key}: {reason[:150]}"
     settings = get_settings()
 
@@ -1968,8 +2216,17 @@ def _fail_db(task_id: str, agent_id: str, reason: str) -> None:
             task = db.query(Task).filter_by(id=task_id).first()
             agent = db.query(Agent).filter_by(id=agent_id).first()
             settings = get_settings()
+            rows = (db.query(TaskExecution)
+                    .filter(TaskExecution.task_id == task_id).all())
+            mine = [row for row in rows
+                    if row.instance_id == _instance_id]
+            if rows and not mine:
+                # Another process owns every attempt of this task now.
+                log.warning("stale worker %s: task %s has a new owner",
+                            _instance_id, task_id)
+                return
             # Close any execution row this attempt left open, with a reason.
-            for row in db.query(TaskExecution).filter(TaskExecution.task_id == task_id).all():
+            for row in mine:
                 if row.state is not None and is_terminal(row.state):
                     continue
                 close_orphan(

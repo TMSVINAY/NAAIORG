@@ -2,7 +2,7 @@
 description: "Product Manager / Business Analysis — Owns the product requirements from the repository requirement source. Turns them into an approved, testable specification and maintains the "
 mode: all
 model: opencode/seaglass-alpha-free
-steps: 50
+steps: 33
 color: "#0ea5e9"
 permissions:
   - action: "*"

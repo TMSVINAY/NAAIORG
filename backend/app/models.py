@@ -555,6 +555,10 @@ class TaskExecution(Base, TimestampMixin):
     ownership_epoch: Mapped[Optional[int]] = mapped_column(Integer, default=0, nullable=True)
     cancel_requested_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     cancel_reason: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    # Checkpoint linkage (§10.2). `checkpoint_state` is none, writing,
+    # complete or invalid; only a complete checkpoint may be used on resume.
+    checkpoint_id: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    checkpoint_state: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
 
 
 class FileClaim(Base):
@@ -616,6 +620,41 @@ class TaskStateTransition(Base):
     actor: Mapped[str] = mapped_column(String(80), default="orchestrator", nullable=False)
     detail: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     created_at: Mapped[int] = mapped_column(Integer, default=now_ms, index=True)
+
+
+class TaskCheckpoint(Base):
+    """One durable checkpoint of one execution.
+
+    The manifest and the file blobs live outside the workspace, under
+    ``data/checkpoints/<execution_id>/<seq>/``. The row is written only after
+    the manifest exists on disk, so a referenced manifest is never half written.
+    A checkpoint records observations; it grants no permission (design §10.1).
+    """
+
+    __tablename__ = "task_checkpoints"
+    __table_args__ = (
+        UniqueConstraint("execution_id", "seq", name="uq_checkpoint_exec_seq"),
+        Index("ix_checkpoint_task", "task_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("ckp"))
+    task_id: Mapped[str] = mapped_column(
+        String(40), ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False
+    )
+    execution_id: Mapped[Optional[str]] = mapped_column(
+        String(40), ForeignKey("task_executions.id", ondelete="SET NULL"), nullable=True
+    )
+    project_id: Mapped[str] = mapped_column(String(40), nullable=False)
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    kind: Mapped[str] = mapped_column(String(30), nullable=False)
+    manifest_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    manifest_path: Mapped[str] = mapped_column(Text, nullable=False)
+    file_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_bytes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    workspace_path: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[int] = mapped_column(Integer, default=now_ms, nullable=False)
+    invalidated_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    invalid_reason: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
 
 
 class OrchestratorLease(Base):

@@ -111,7 +111,7 @@ def main() -> int:
     con = sqlite3.connect(db_path)
     try:
         revision = con.execute("select version_num from alembic_version").fetchone()[0]
-        assert revision == "d6b2c9e4a8f1", revision
+        assert revision == "e7c3d1a9b5f2", revision
         states = dict(con.execute("select id, state from task_executions").fetchall())
         assert states == {
             "exe_run": "running",
@@ -125,7 +125,15 @@ def main() -> int:
         assert con.execute("select count(*) from orchestrator_leases").fetchone()[0] == 0
         indexes = {r[0] for r in con.execute(
             "select name from sqlite_master where type='index'").fetchall()}
-        assert {"uq_active_exec", "uq_running_exec", "ix_tst_task"} <= indexes, sorted(indexes)
+        assert {"uq_active_exec", "uq_running_exec", "ix_tst_task",
+                "ix_checkpoint_task"} <= indexes, sorted(indexes)
+        tables = {r[0] for r in con.execute(
+            "select name from sqlite_master where type='table'").fetchall()}
+        assert "task_checkpoints" in tables, sorted(tables)
+        execution_columns = {r[1] for r in con.execute(
+            "pragma table_info(task_executions)").fetchall()}
+        assert {"checkpoint_id", "checkpoint_state"} <= execution_columns, \
+            sorted(execution_columns)
         # Historical text is untouched.
         assert con.execute(
             "select status from task_executions where id = 'exe_bad'").fetchone()[0] == "interrupted"
@@ -142,8 +150,10 @@ def main() -> int:
             "select name from sqlite_master where type='table'").fetchall()}
         assert "task_state_transitions" not in tables
         assert "orchestrator_leases" not in tables
+        assert "task_checkpoints" not in tables
         cols = {r[1] for r in con.execute("pragma table_info(task_executions)").fetchall()}
         assert "state" not in cols and "ownership_epoch" not in cols, sorted(cols)
+        assert "checkpoint_id" not in cols and "checkpoint_state" not in cols, sorted(cols)
         assert con.execute("select count(*) from task_executions").fetchone()[0] == 3
         assert con.execute(
             "select status from task_executions where id = 'exe_ok'").fetchone()[0] == "succeeded"

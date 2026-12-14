@@ -27,6 +27,12 @@ def _split_paths(raw: str) -> list[Path]:
     return [Path(p).expanduser() for p in raw.split(os.pathsep) if p.strip()]
 
 
+def _path_env(name: str, default: str) -> Path:
+    """A path setting. A relative value is resolved against the repo root."""
+    path = Path(_env(name, default)).expanduser()
+    return path if path.is_absolute() else REPO_ROOT / path
+
+
 def _env_bool(name: str, default: bool) -> bool:
     raw = os.environ.get(name)
     if raw is None or raw == "":
@@ -76,6 +82,10 @@ class Settings:
     )
     workspace_root: Path = field(
         default_factory=lambda: REPO_ROOT / _env("WORKSPACE_ROOT", "workspace")
+    )
+    # Checkpoint manifests and blobs live outside the project workspace.
+    checkpoint_dir: Path = field(
+        default_factory=lambda: _path_env("ORCH_CHECKPOINT_DIR", "data/checkpoints")
     )
     log_level: str = _env("LOG_LEVEL", "INFO")
 

@@ -5,6 +5,10 @@ Revises: f7b9c2d4e6a8
 Create Date: 2026-12-12 00:00:00.000000
 
 Additive only. No existing row is changed or removed.
+
+The upgrade is guarded: a database that an earlier ``create_all()`` start-up
+already gave these objects is adopted instead of failing on a duplicate
+column or table. A fresh database gets exactly the same objects.
 """
 from __future__ import annotations
 
@@ -20,32 +24,46 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+_CLAIM_INDEXES = (
+    ("ix_file_claim_project_path", ["project_id", "path", "released_at"]),
+    ("ix_file_claim_task", ["task_id"]),
+    ("ix_file_claim_session", ["session_id"]),
+)
+
+
 def upgrade() -> None:
-    with op.batch_alter_table("tasks", schema=None) as batch_op:
-        batch_op.add_column(sa.Column("write_grants", sa.JSON(), nullable=True))
+    inspector = sa.inspect(op.get_bind())
 
-    with op.batch_alter_table("task_executions", schema=None) as batch_op:
-        batch_op.add_column(sa.Column("modified_files", sa.JSON(), nullable=True))
+    task_columns = {c["name"] for c in inspector.get_columns("tasks")}
+    if "write_grants" not in task_columns:
+        with op.batch_alter_table("tasks", schema=None) as batch_op:
+            batch_op.add_column(sa.Column("write_grants", sa.JSON(), nullable=True))
 
-    op.create_table(
-        "file_claims",
-        sa.Column("id", sa.String(40), primary_key=True),
-        sa.Column("project_id", sa.String(40), sa.ForeignKey("projects.id", ondelete="CASCADE"),
-                  nullable=False),
-        sa.Column("task_id", sa.String(40), sa.ForeignKey("tasks.id", ondelete="CASCADE"),
-                  nullable=False),
-        sa.Column("agent_id", sa.String(40), nullable=True),
-        sa.Column("session_id", sa.String(60), nullable=True),
-        sa.Column("path", sa.Text(), nullable=False),
-        sa.Column("created_at", sa.Integer(), nullable=True),
-        sa.Column("heartbeat_at", sa.Integer(), nullable=True),
-        sa.Column("released_at", sa.Integer(), nullable=True),
-        sa.Column("release_reason", sa.String(80), nullable=True),
-    )
-    op.create_index("ix_file_claim_project_path", "file_claims",
-                    ["project_id", "path", "released_at"])
-    op.create_index("ix_file_claim_task", "file_claims", ["task_id"])
-    op.create_index("ix_file_claim_session", "file_claims", ["session_id"])
+    exec_columns = {c["name"] for c in inspector.get_columns("task_executions")}
+    if "modified_files" not in exec_columns:
+        with op.batch_alter_table("task_executions", schema=None) as batch_op:
+            batch_op.add_column(sa.Column("modified_files", sa.JSON(), nullable=True))
+
+    if "file_claims" not in inspector.get_table_names():
+        op.create_table(
+            "file_claims",
+            sa.Column("id", sa.String(40), primary_key=True),
+            sa.Column("project_id", sa.String(40), sa.ForeignKey("projects.id", ondelete="CASCADE"),
+                      nullable=False),
+            sa.Column("task_id", sa.String(40), sa.ForeignKey("tasks.id", ondelete="CASCADE"),
+                      nullable=False),
+            sa.Column("agent_id", sa.String(40), nullable=True),
+            sa.Column("session_id", sa.String(60), nullable=True),
+            sa.Column("path", sa.Text(), nullable=False),
+            sa.Column("created_at", sa.Integer(), nullable=True),
+            sa.Column("heartbeat_at", sa.Integer(), nullable=True),
+            sa.Column("released_at", sa.Integer(), nullable=True),
+            sa.Column("release_reason", sa.String(80), nullable=True),
+        )
+    existing_indexes = {i["name"] for i in inspector.get_indexes("file_claims")}
+    for index_name, columns in _CLAIM_INDEXES:
+        if index_name not in existing_indexes:
+            op.create_index(index_name, "file_claims", columns)
 
 
 def downgrade() -> None:

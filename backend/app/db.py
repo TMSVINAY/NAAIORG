@@ -38,6 +38,10 @@ def _make_engine(db_path: Path) -> Engine:
         cursor.execute("PRAGMA journal_mode=WAL")
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.execute("PRAGMA busy_timeout=30000")
+        # WAL + NORMAL survives a process crash (design §12.2) and costs far
+        # less per commit than the default FULL.
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.execute("PRAGMA cache_size=-20000")
         cursor.close()
 
     return engine

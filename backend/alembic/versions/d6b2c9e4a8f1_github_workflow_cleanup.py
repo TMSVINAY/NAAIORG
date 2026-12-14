@@ -11,6 +11,9 @@ repository at a pinned commit.
 
 Historical documents table (project_documents) is kept intact; only
 the Project intake-upload columns are removed.
+
+The upgrade drops only the columns that are still present, so a database
+that never had them is adopted instead of failing.
 """
 from __future__ import annotations
 
@@ -26,13 +29,23 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+_OBSOLETE_COLUMNS = (
+    "requirement_doc_path",
+    "requirement_doc_name",
+    "requirement_doc_hash",
+    "requirement_processing_status",
+    "requirement_summary",
+)
+
+
 def upgrade() -> None:
-    with op.batch_alter_table("projects", schema=None) as batch_op:
-        batch_op.drop_column("requirement_doc_path")
-        batch_op.drop_column("requirement_doc_name")
-        batch_op.drop_column("requirement_doc_hash")
-        batch_op.drop_column("requirement_processing_status")
-        batch_op.drop_column("requirement_summary")
+    inspector = sa.inspect(op.get_bind())
+    project_columns = {c["name"] for c in inspector.get_columns("projects")}
+    obsolete = [name for name in _OBSOLETE_COLUMNS if name in project_columns]
+    if obsolete:
+        with op.batch_alter_table("projects", schema=None) as batch_op:
+            for name in obsolete:
+                batch_op.drop_column(name)
 
 
 def downgrade() -> None:

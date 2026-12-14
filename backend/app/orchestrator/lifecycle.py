@@ -173,6 +173,8 @@ def transition(
     task_status: Any = _UNSET,
     project_id: Optional[str] = None,
     commit: bool = True,
+    owner_instance_id: Optional[str] = None,
+    owner_epoch: Optional[int] = None,
 ) -> bool:
     """Move one execution to ``to_state`` with a compare-and-set.
 
@@ -221,6 +223,10 @@ def transition(
         query = query.filter(TaskExecution.state.is_(None))
     else:
         query = query.filter(TaskExecution.state == expected)
+    if owner_instance_id is not None:
+        query = query.filter(TaskExecution.instance_id == owner_instance_id)
+    if owner_epoch is not None:
+        query = query.filter(TaskExecution.ownership_epoch == owner_epoch)
     applied = query.update(values, synchronize_session=False)
     if not applied:
         _expire_if_persistent(db, execution)

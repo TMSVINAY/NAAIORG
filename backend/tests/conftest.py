@@ -11,7 +11,7 @@ import pathlib
 import sys
 import tempfile
 from sqlalchemy import create_engine, text
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session
 
 _TMP = pathlib.Path(tempfile.mkdtemp(prefix="orch-test-"))
 os.environ["ORCH_DB_PATH"] = str(_TMP / "orchestrator.db")
@@ -24,6 +24,7 @@ os.environ["ORCH_SECRET_KEY_PATH"] = str(_TMP / "secrets.key")
 os.environ["ORCH_BACKUP_DIR"] = str(_TMP / "backups")
 os.environ["ORCH_BOOTSTRAP_PASSWORD_FILE"] = str(_TMP / "bootstrap-ceo-password.txt")
 os.environ["ORCH_COOKIE_SECURE"] = "0"
+os.environ["ORCH_CHECKPOINT_DIR"] = str(_TMP / "checkpoints")
 
 CEO_EMAIL = os.environ["ORCH_CEO_EMAIL"]
 CEO_PASSWORD = os.environ["ORCH_CEO_PASSWORD"]
@@ -70,34 +71,18 @@ def anon(app: Any, client: Any) -> Any:
 
 @pytest.fixture()
 def db() -> Generator[Session, None, None]:
-    """Isolated database per test using nested transaction isolation.
-    
-    Each test starts a nested transaction that is rolled back after the test completes,
-    preventing concurrent write conflicts with SQLite.
+    """Database session for tests that write rows directly.
+
+    The suite shares one database. A test that commits rows which other tests
+    count must clean them up (see test_lifecycle._no_shared_state). The session
+    is always closed, so its SQLite lock is released before the test ends.
     """
-    from app.db import init_db, db_session, engine, Base, get_settings
-    import app.db
-    
-    # Begin a nested transaction
-    connection = engine.connect()
-    nested_tx = connection.begin_nested()
-    
-    # Session scoped to this connection
-    session_local = sessionmaker(bind=connection, autoflush=False, expire_on_commit=False, future=True)
-    session = session_local()
-    
-    # Begin a full transaction
-    session.begin()
-    
+    from app.db import engine, init_db
+
+    init_db()
+    session = Session(bind=engine, autoflush=False, expire_on_commit=False)
     try:
-        init_db()
         yield session
-        # Rollback the transaction to clean up
-        session.rollback()
-    except Exception:
-        session.rollback()
-        raise
     finally:
+        session.rollback()
         session.close()
-        nested_tx.rollback()
-        connection.close()

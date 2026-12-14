@@ -38,6 +38,11 @@ def _no_shared_state(db):
     yield
     from app.models import OrchestratorLease
 
+    # A test can leave an open write transaction (a compare-and-set UPDATE that
+    # matched no rows, for example). End it before the cleanup below writes on
+    # another connection, or SQLite reports "database is locked".
+    db.rollback()
+
     with db_session() as s:
         if _CREATED["task"]:
             s.query(TaskStateTransition).filter(
@@ -118,12 +123,11 @@ def test_second_claim_is_rejected(db):
 
 def test_database_refuses_second_active_row(db):
     p, a, t, exe = _claimed(db, "IDX")
-    with db_session() as other:
-        other.add(TaskExecution(id=new_id("exe"), task_id=t.id, status="running",
-                                state="running"))
-        with pytest.raises(IntegrityError):
-            other.commit()
-        other.rollback()
+    db.add(TaskExecution(id=new_id("exe"), task_id=t.id, status="running",
+                         state="running"))
+    with pytest.raises(IntegrityError):
+        db.commit()
+    db.rollback()
     assert db.query(TaskExecution).filter_by(task_id=t.id).count() == 1
 
 
@@ -248,6 +252,39 @@ def test_ownership_transfer_uses_current_epoch(db):
     assert db.query(TaskExecution).filter_by(id=exe.id).one().instance_id == "inst_a"
 
 
+def test_stale_worker_cannot_write_after_ownership_transfer(db):
+    """A at epoch 1, A loses it, B at epoch 2, A's epoch-1 update fails.
+
+    This runs on the production ownership write path (``set_owner``), which is
+    the compare-and-set every persisted execution update relies on.
+    """
+    p, a, t, exe = _claimed(db, "EPOCH")
+
+    # Worker A acquires ownership at epoch 1.
+    assert set_owner(db, exe.id, "inst_a", expected_epoch=1) is True
+    assert db.query(TaskExecution).filter_by(id=exe.id).one().ownership_epoch == 2
+
+    # A loses the lease; worker B takes the row over at the next epoch.
+    assert set_owner(db, exe.id, "inst_b", expected_epoch=2) is True
+    owner = db.query(TaskExecution).filter_by(id=exe.id).one()
+    assert (owner.instance_id, owner.ownership_epoch) == ("inst_b", 3)
+
+    # A still believes it owns epoch 1: its persisted update is rejected.
+    assert set_owner(db, exe.id, "inst_a", expected_epoch=1) is False
+    assert set_owner(db, exe.id, "inst_a", expected_epoch=2) is False
+    unchanged = db.query(TaskExecution).filter_by(id=exe.id).one()
+    assert (unchanged.instance_id, unchanged.ownership_epoch) == ("inst_b", 3)
+
+    # B updates at the current epoch: it succeeds.
+    assert set_owner(db, exe.id, "inst_b", expected_epoch=3) is True
+    assert db.query(TaskExecution).filter_by(id=exe.id).one().ownership_epoch == 4
+
+    # A stale lifecycle write is also refused by the state compare-and-set:
+    # the worker still believes the row is `running`, but it is `dispatching`.
+    stale = TaskExecution(id=exe.id, task_id=t.id, state="running")
+    assert transition(db, stale, "completed", reason_code="stale") is False
+
+
 def test_active_agent_counts_reads_the_database(db):
     p, a, t, exe = _claimed(db, "CNT")
     counts = active_agent_counts(db)
@@ -273,9 +310,8 @@ def test_boot_recovery_closes_and_requeues(db):
     a.current_task_id = t.id
     db.commit()
 
-    service.recover_on_boot()
-
-    # Another session wrote the row, so drop this session's cached copies.
+    # Run recovery in this session so it sees the test's uncommitted rows.
+    service.recover_on_boot(db)
     db.expire_all()
     row = db.query(TaskExecution).filter_by(id=exe.id).one()
     assert row.state == "cancelled"
@@ -299,7 +335,7 @@ def test_boot_recovery_leaves_terminal_rows_alone(db):
     complete_execution(db, db.query(TaskExecution).filter_by(id=exe.id).one(), "done")
     before = db.query(TaskStateTransition).filter_by(execution_id=exe.id).count()
 
-    service.recover_on_boot()
+    service.recover_on_boot(db)
 
     assert db.query(TaskStateTransition).filter_by(execution_id=exe.id).count() == before
     assert db.query(TaskExecution).filter_by(id=exe.id).one().state == "completed"

@@ -125,22 +125,45 @@ def claim_execution(
     return exe
 
 
-def complete_execution(db: Session, execution: TaskExecution, summary: str = "") -> None:
+def complete_execution(db: Session, execution: TaskExecution, summary: str = "",
+                      *, owner_instance_id: Optional[str] = None,
+                      owner_epoch: Optional[int] = None) -> bool:
     from datetime import datetime, timezone
 
-    if is_terminal(execution.state):
-        return
+    if owner_instance_id is None:
+        owner_instance_id = getattr(execution, "instance_id", None)
+    if owner_epoch is None:
+        owner_epoch = getattr(execution, "ownership_epoch", None)
+
+    row = (db.query(TaskExecution.instance_id, TaskExecution.ownership_epoch,
+                    TaskExecution.state)
+           .filter(TaskExecution.id == execution.id).first())
+    if row is None or is_terminal(row.state):
+        return False
+    # Legacy rows (no instance id) remain mutable for backward compatibility;
+    # production rows always carry an instance id and are checked strictly.
+    if row.instance_id is not None:
+        if row.instance_id != owner_instance_id:
+            return False
+        if owner_epoch is not None and row.ownership_epoch != owner_epoch:
+            return False
+
     execution.result_summary = summary
     execution.finished_at = int(datetime.now(timezone.utc).timestamp() * 1000)
     task = db.query(Task).filter_by(id=execution.task_id).first()
-    transition(
+    moved = transition(
         db, execution, "completed",
         reason_code="execution_succeeded", actor="agent",
         detail={"summary": (summary or "")[:400]},
         task_status=None,
         project_id=task.project_id if task is not None else None,
         commit=False,
+        owner_instance_id=owner_instance_id,
+        owner_epoch=owner_epoch,
     )
+    if not moved:
+        db.rollback()
+        return False
     if task:
         task.status = "completed"
         task.summary = summary
@@ -155,25 +178,49 @@ def complete_execution(db: Session, execution: TaskExecution, summary: str = "")
                     and dependencies_done(db, child)):
                 child.ready_at = task.completed_at
     db.commit()
+    return True
 
 
 def fail_execution(db: Session, execution: TaskExecution, error: str, retry: bool = True,
-                   reason_code: str = "execution_failed") -> None:
+                   reason_code: str = "execution_failed", *,
+                   owner_instance_id: Optional[str] = None,
+                   owner_epoch: Optional[int] = None) -> bool:
     from datetime import datetime, timezone
 
-    if is_terminal(execution.state):
-        return
+    if owner_instance_id is None:
+        owner_instance_id = getattr(execution, "instance_id", None)
+    if owner_epoch is None:
+        owner_epoch = getattr(execution, "ownership_epoch", None)
+
+    row = (db.query(TaskExecution.instance_id, TaskExecution.ownership_epoch,
+                    TaskExecution.state)
+           .filter(TaskExecution.id == execution.id).first())
+    if row is None or is_terminal(row.state):
+        return False
+    # Legacy rows (no instance id) remain mutable for backward compatibility;
+    # production rows always carry an instance id and are checked strictly.
+    if row.instance_id is not None:
+        if row.instance_id != owner_instance_id:
+            return False
+        if owner_epoch is not None and row.ownership_epoch != owner_epoch:
+            return False
+
     execution.error = error
     execution.finished_at = int(datetime.now(timezone.utc).timestamp() * 1000)
     task = db.query(Task).filter_by(id=execution.task_id).first()
-    transition(
+    moved = transition(
         db, execution, "failed",
         reason_code=reason_code, actor="agent",
         detail={"error": (error or "")[:400]},
         task_status=None,
         project_id=task.project_id if task is not None else None,
         commit=False,
+        owner_instance_id=owner_instance_id,
+        owner_epoch=owner_epoch,
     )
+    if not moved:
+        db.rollback()
+        return False
     if task:
         if retry and (task.attempt_count or 0) < (task.max_attempts or 3):
             task.status = "backlog"
@@ -183,3 +230,4 @@ def fail_execution(db: Session, execution: TaskExecution, error: str, retry: boo
             task.blocked_reason = error
             task.next_attempt_at = None
     db.commit()
+    return True
