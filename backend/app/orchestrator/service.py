@@ -101,6 +101,8 @@ MAX_TOP_RECOVERIES = 3
 STALL_TRIGGER_S = 8 * 60
 QUERY_TIMEOUT_DEFAULT_S = 900
 TOP_AGENT_KEY = "chief-ai-officer"
+REVIEW_TAG = "[awaiting-review]"
+REVIEW_PREFIX = "FREV-"
 
 # Agents that may pick up a task of a given type when its assigned owner is
 # saturated (work stealing). Restricted to the same discipline so write scopes
@@ -562,6 +564,121 @@ def _alternate_agent(db: Session, task: Task) -> Optional[Agent]:
     return None
 
 
+def _failure_reviews(db: Session, project_id: str, task_key: str) -> list[Task]:
+    """Existing failure-review tasks for one failed task, oldest first."""
+    prefix = f"{REVIEW_PREFIX}{task_key}-"
+    rows = (db.query(Task)
+            .filter(Task.project_id == project_id,
+                    Task.task_key.like(f"{prefix}%"))
+            .all())
+    return sorted(rows, key=lambda t: t.task_key)
+
+
+REVIEW_TERMINAL = ("completed", "failed", "cancelled")
+
+
+def _review_pending(review: Task) -> bool:
+    """True while a review task can still run or is running."""
+    return review.status not in REVIEW_TERMINAL
+
+
+def _review_origin(task_key: str) -> Optional[str]:
+    """Return the original task key for a review task key (FREV-<key>-<n>)."""
+    match = re.match(rf"^{REVIEW_PREFIX}(.+)-(\d+)$", task_key or "", re.I)
+    return match.group(1) if match else None
+
+
+def _has_pending_review(db: Session, project_id: str, task_key: str) -> bool:
+    """True while an existing agent has a failure review in progress."""
+    return any(_review_pending(r)
+               for r in _failure_reviews(db, project_id, task_key))
+
+
+def _review_agent_id(db: Session, task: Task,
+                     exclude_id: Optional[str] = None) -> Optional[str]:
+    """Pick an existing agent to review why ``task`` failed."""
+    top = agent_id_for(db, TOP_AGENT_KEY)
+    if top is not None and top != exclude_id:
+        return top
+    alt = _alternate_agent(db, task)
+    if alt is not None and alt.id != exclude_id:
+        return alt.id
+    q = db.query(Agent).filter(Agent.status != "retired")
+    if exclude_id:
+        q = q.filter(Agent.id != exclude_id)
+    others = q.all()
+    if others:
+        for a in others:
+            if a.id != task.assigned_agent_id:
+                return a.id
+        return others[0].id
+    if task.assigned_agent_id and task.assigned_agent_id != exclude_id:
+        return task.assigned_agent_id
+    return None
+
+
+def _raise_failure_review(db: Session, project: Project, task: Task,
+                          n: int, *, exclude_agent_id: Optional[str] = None,
+                          cause: Optional[str] = None) -> Optional[Task]:
+    """Create a review task for one failed task, assigned to an existing agent."""
+    agent_id = _review_agent_id(db, task, exclude_id=exclude_agent_id)
+    if agent_id is None:
+        log.warning("no agent available to review failure of %s", task.task_key)
+        return None
+    reason = (task.blocked_reason or "unknown failure")[:800]
+    cause_line = f"Previous review failed: {cause}\n" if cause else ""
+    recent = (db.query(TaskExecution)
+              .filter_by(task_id=task.id)
+              .order_by(TaskExecution.locked_at.desc())
+              .limit(3).all())
+    history = "\n".join(
+        f"- attempt {e.attempt}: {e.status}: {(e.error or 'no error text')[:200]}"
+        for e in recent
+    ) or "- no execution rows"
+    review = Task(
+        id=new_id("tsk"), project_id=project.id,
+        task_key=f"{REVIEW_PREFIX}{task.task_key}-{n}",
+        title=f"Review failure of {task.task_key} and fix the cause",
+        description=(
+            f"Task {task.task_key} ({task.title}) failed and must NOT be retried "
+            "blindly. As an existing agent in this organisation, review why it "
+            "failed and fix the cause.\n"
+            f"Failure reason: {reason}\n"
+            f"Attempts so far: {task.attempt_count or 0}\n"
+            f"{cause_line}"
+            "Recent executions:\n"
+            f"{history}\n"
+            "1. Read the task description, its reports, recent execution records "
+            "and the workspace.\n"
+            "2. Find the real root cause of the failure (wrong path, missing "
+            "permission, missing input file, bad prompt, broken deliverable).\n"
+            "3. Fix the root cause in the workspace (write only in the folders "
+            "granted to this task). If the task deliverable itself is missing, "
+            "complete it.\n"
+            f"4. Write your findings to reports/failure-review-{task.task_key}-{n}.md.\n"
+            "5. Report DONE with real verification. The failed task is re-queued "
+            "automatically after this review completes."
+        ),
+        type="management", assigned_agent_id=agent_id, priority="high",
+        phase=task.phase, status="backlog", ready_at=now_ms(),
+        write_grants=list(STAGE_REPAIR_SCOPES.get(task.phase or "", [])),
+        definition_of_done=(
+            f"Root cause of the {task.task_key} failure is identified, fixed and "
+            "recorded in the review report."
+        ),
+    )
+    db.add(review)
+    db.flush()
+    return review
+
+
+def _preserve_recovery_tags(old: Optional[str], new: str) -> str:
+    """Keep durable recovery counters when a new failure text replaces the reason."""
+    kept = re.findall(r"\[(?:auto-reassign|auto-restart):\d+\]", old or "")
+    out = (new or "")[:500].strip()
+    return (out + (" " + " ".join(kept) if kept else "")).strip()
+
+
 def _report_recovery_failure(db: Session, task: Task, project: Project) -> None:
     """Record a CTO decision and notify the Product Owner once recovery is exhausted."""
     existing = (
@@ -709,28 +826,117 @@ def _recover_tasks() -> None:
                 if _top_recovery_in_flight(db, project.id, task.phase):
                     continue
                 tag = task.blocked_reason or ""
-                match = re.search(r"\[auto-reassign:(\d+)\]", tag)
-                count = int(match.group(1)) if match else 0
-                if count >= MAX_AUTO_REASSIGN:
+                if (task.task_key or "").upper().startswith(REVIEW_PREFIX):
+                    # A failed review task is also failed work: assign another
+                    # existing agent to redo the review. The new review joins
+                    # the same family (FREV-<original>-<n>), so the original
+                    # task keeps waiting until a review completes.
+                    orig_key = _review_origin(task.task_key)
+                    if not orig_key:
+                        continue
+                    family = _failure_reviews(db, project.id, orig_key)
+                    if any(_review_pending(r) for r in family):
+                        continue
+                    orig = (db.query(Task)
+                            .filter_by(project_id=project.id,
+                                       task_key=orig_key).first())
+                    if orig is None:
+                        continue
+                    if len(family) >= MAX_AUTO_REASSIGN:
+                        _report_recovery_failure(db, orig, project)
+                        continue
+                    review = _raise_failure_review(
+                        db, project, orig, len(family) + 1,
+                        exclude_agent_id=task.assigned_agent_id,
+                        cause=f"{task.task_key}: {tag[:400]}",
+                    )
+                    if review is None:
+                        continue
+                    changed = True
+                    reviewer = db.query(Agent).filter_by(id=review.assigned_agent_id).first()
+                    emit(
+                        db, "task.created",
+                        f"{review.task_key}: {reviewer.name if reviewer else 'existing agent'}"
+                        f" assigned to review why {orig.task_key} failed"
+                        f" and why review {task.task_key} failed",
+                        project_id=project.id, task_id=review.id,
+                        agent_id=review.assigned_agent_id, commit=False,
+                    )
+                    continue
+                reviews = _failure_reviews(db, project.id, task.task_key)
+                if any(_review_pending(r) for r in reviews):
+                    # A review is in progress: do not retry the failed task
+                    # blindly and do not create a duplicate review. It resumes
+                    # only after a review completes.
+                    task.next_attempt_at = None
+                    continue
+                if REVIEW_TAG in tag and any(r.status == "completed" for r in reviews):
+                    # The review raised for this failure completed: resume the
+                    # original task once. The tag is cleared below, so a later
+                    # failure raises a fresh review instead of looping here.
+                    alt = _alternate_agent(db, task)
+                    if alt is not None:
+                        task.assigned_agent_id = alt.id
+                    task.attempt_count = 0
+                    task.status = "backlog"
+                    task.model_override = None
+                    task.next_attempt_at = None
+                    task.ready_at = now_ms()
+                    review_key = reviews[-1].task_key if reviews else "review"
+                    task.blocked_reason = re.sub(
+                        rf"\s*{re.escape(REVIEW_TAG)}", "", tag).strip()
+                    changed = True
+                    emit(
+                        db, "task.reassigned",
+                        f"{task.task_key}: resuming after failure review "
+                        f"({review_key})",
+                        project_id=task.project_id, task_id=task.id, commit=False,
+                    )
+                    continue
+                if len(reviews) >= MAX_AUTO_REASSIGN:
+                    # Recovery cycles exhausted: keep the durable counter and
+                    # record a CTO decision instead of looping forever.
+                    cleaned = re.sub(r"\[auto-reassign:\d+\]", "", tag).strip()
+                    task.blocked_reason = (
+                        f"{cleaned} [auto-reassign:{MAX_AUTO_REASSIGN}]"
+                    ).strip()
+                    changed = True
                     _report_recovery_failure(db, task, project)
                     continue
-                alt = _alternate_agent(db, task)
-                if alt is not None:
-                    task.assigned_agent_id = alt.id
-                task.attempt_count = 0
-                task.status = "backlog"
-                task.model_override = None
-                task.next_attempt_at = None
-                task.ready_at = now_ms()
-                cleaned = re.sub(r"\[auto-reassign:\d+\]", "", tag).strip()
-                task.blocked_reason = (f"{cleaned} [auto-reassign:{count + 1}]").strip()
-                changed = True
-                emit(
-                    db, "task.reassigned",
-                    f"{task.task_key}: auto-reassigned after failure"
-                    + (f" to {alt.name}" if alt else ""),
-                    project_id=task.project_id, task_id=task.id, commit=False,
+                # Never retry blindly: an existing agent reviews the failure,
+                # fixes the cause, and this task resumes after that review.
+                n = len(reviews) + 1
+                review = _raise_failure_review(
+                    db, project, task, n,
+                    exclude_agent_id=task.assigned_agent_id if reviews else None,
+                    cause=f"{task.task_key}: {tag[:400]}" if reviews else None,
                 )
+                if review is None:
+                    continue
+                cleaned = re.sub(r"\[auto-reassign:\d+\]", "", tag).strip()
+                task.blocked_reason = (
+                    f"{cleaned} [auto-reassign:{n}] {REVIEW_TAG}"
+                ).strip()
+                changed = True
+                reviewer = db.query(Agent).filter_by(id=review.assigned_agent_id).first()
+                emit(
+                    db, "task.created",
+                    f"{review.task_key}: {reviewer.name if reviewer else 'existing agent'}"
+                    f" assigned to review why {task.task_key} failed",
+                    project_id=project.id, task_id=review.id,
+                    agent_id=review.assigned_agent_id, commit=False,
+                )
+
+            # A task must not retry while its failure review is in progress.
+            # Skip dispatching it this cycle so other tasks can proceed; it will
+            # be retried after the review completes naturally.
+            for task in db.query(Task).filter(Task.status.in_(("backlog", "assigned"))).all():
+                project = projects.get(task.project_id)
+                if project is None or project.paused_at:
+                    continue
+                if _has_pending_review(db, project.id, task.task_key):
+                    # Do not change status - just skip this task this cycle.
+                    continue
 
             for task in db.query(Task).filter(Task.status == "blocked").all():
                 project = projects.get(task.project_id)
@@ -2416,9 +2622,23 @@ def _handle_oc_event(evt: dict[str, Any]) -> None:
             if etype == "session.execution.succeeded":
                 fut.set_result(None)
             else:
-                err = (data.get("error") or data.get("message")
-                       or ("execution interrupted" if etype.endswith("interrupted")
-                           else "execution failed"))
+                # Prefer the actual error from the event data; fall back to
+                # contextual hints only when OpenCode did not include an explicit
+                # error message. This preserves the real failure reason (e.g. shell
+                # command failure) instead of always defaulting to the generic
+                # "execution interrupted" message.
+                err = data.get("error") or data.get("message")
+                if not err:
+                    reasons: list[str] = []
+                    if etype.endswith("interrupted"):
+                        reasons.append("execution interrupted")
+                    if data.get("exitCode") is not None:
+                        reasons.append(f"exitCode={data["exitCode"]}")
+                    if data.get("status") == "crashed":
+                        reasons.append("process crashed")
+                    if ctx and ctx.get("agent_id"):
+                        reasons.append(f"agent={ctx["agent_id"]}")
+                    err = " | ".join(reasons) or "execution interrupted"
                 fut.set_exception(RuntimeError(str(err)[:500]))
 
     if not ctx:

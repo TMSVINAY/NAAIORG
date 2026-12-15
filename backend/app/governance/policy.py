@@ -63,7 +63,7 @@ DENY_ACTIONS = (
 WRITE_ACTIONS = ("edit", "write", "patch", "multiedit", "create")
 SHELL_ACTIONS = ("shell", "bash", "command")
 
-SHELL_CONTROL_CHARS = ("`", "$(", "${", ">", "<")
+SHELL_CONTROL_CHARS = ("`", "$(", "${")  # Removed > and < - safe redirections now allowed
 
 
 @dataclass(frozen=True)
@@ -209,7 +209,36 @@ def split_shell(command: str) -> list[str] | None:
         return None
     if any(ch in text for ch in SHELL_CONTROL_CHARS):
         return None
-    parts = re.split(r"\|\||&&|;|\||\r?\n|&", text)
+    # A bare & is backgrounding and must stay unparsable.
+    if re.search(r"(?<![0-9<>])&(?![>&])", text):
+        return None
+    # Safe redirections (>, >>, <, 2>, 2>&1, &) are stripped before the
+    # command-name check; reject only targets outside the working tree.
+    def _redirect_target(target: str) -> str:
+        raw = target.strip().strip(chr(34) + chr(39))
+        if not raw or raw in ("&1", "&2", "&0"):
+            return ""
+        norm = raw.replace(chr(92), "/")
+        if re.match(r"^[A-Za-z]:/", norm) or norm.startswith(("/", "~")):
+            return None  # type: ignore[return-value]
+        if ".." in norm.split("/"):
+            return None  # type: ignore[return-value]
+        return raw
+    cleaned = text
+    for pattern in (
+        r"2>&1", r"1>&2", r"2>&2", r"&1", r"&2",
+        r">>\s*\S+", r">\s*\S+", r"<\s*\S+",
+    ):
+        for match in list(re.finditer(pattern, cleaned)):
+            token = match.group(0)
+            if ">" in token or "<" in token:
+                target = re.sub(r"^[0-9]*>?>?", "", token).strip() if ">" in token else re.sub(r"^<", "", token).strip()
+                if _redirect_target(target) is None:
+                    return None
+            cleaned = cleaned[:match.start()] + " " + cleaned[match.end():]
+    if any(ch in cleaned for ch in SHELL_CONTROL_CHARS):
+        return None
+    parts = re.split(r"\|\||&&|;|\||\r?\n", cleaned)
     out = [p.strip() for p in parts if p and p.strip()]
     return out or None
 

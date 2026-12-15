@@ -57,14 +57,14 @@ STAGE_REPAIR_SCOPES: dict[str, list[str]] = {
 def grants_for_task(task: Task) -> list[str]:
     """Write grants for one task. Only stage folders, never ``**``."""
     key = (task.task_key or "").upper()
-    if key.startswith("TOP-REC-"):
+    if key.startswith("TOP-REC-") or key.startswith("FREV-"):
         return list(STAGE_REPAIR_SCOPES.get(task.phase or "", []))
     return list(task.write_grants or [])
 
 
 def confinement_stage(task: Task) -> Optional[str]:
     key = (task.task_key or "").upper()
-    if key.startswith("TOP-REC-"):
+    if key.startswith("TOP-REC-") or key.startswith("FREV-"):
         return task.phase
     return None
 
@@ -342,6 +342,13 @@ def parse_permission_request(data: dict[str, Any]) -> tuple[str, str, str | None
                   or payload.get("id"))
     action = (payload.get("action") or payload.get("type") or payload.get("name") or "")
     resource = payload.get("resource") or payload.get("path") or payload.get("command")
+    if not resource and action == "shell":
+        # OpenCode v2.5.1 splits a compound shell command into one resource
+        # per simple command (for example "cmd 2>&1" and "tee out.log").
+        # Re-join those segments so every segment is checked, never dropped.
+        resources = payload.get("resources")
+        if isinstance(resources, list) and resources:
+            resource = " | ".join(str(item) for item in resources)
     if not resource:
         patterns = payload.get("patterns") or payload.get("paths") or payload.get("resources")
         if isinstance(patterns, list) and patterns:
