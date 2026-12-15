@@ -17,6 +17,7 @@ import json
 from typing import Any
 
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..models import AuditLog, new_id, now_ms
@@ -93,47 +94,54 @@ def audit(
     commit: bool = True,
 ) -> AuditLog:
     """Append one audited action and extend the hash chain."""
-    previous = (
-        db.query(AuditLog)
-        .filter(AuditLog.hash.isnot(None))
-        .order_by(AuditLog.seq.desc(), AuditLog.ts.desc())
-        .first()
-    )
-    seq = int(previous.seq or 0) + 1 if previous is not None else 1
-    prev_hash = previous.hash if previous is not None and previous.hash else GENESIS_HASH
-    ts = now_ms()
-    row_id = new_id("aud")
-    row = AuditLog(
-        id=row_id,
-        seq=seq,
-        ts=ts,
-        actor_type=actor_type,
-        actor_id=actor_id,
-        action=action,
-        entity_type=entity_type,
-        entity_id=entity_id,
-        before=before,
-        after=after,
-        request_id=request_id,
-        prev_hash=prev_hash,
-    )
-    row.hash = compute_hash(
-        row_id=row_id,
-        seq=seq,
-        ts=ts,
-        actor_type=actor_type,
-        actor_id=actor_id,
-        action=action,
-        entity_type=entity_type,
-        entity_id=entity_id,
-        before=before,
-        after=after,
-        request_id=request_id,
-        prev_hash=prev_hash,
-    )
-    db.add(row)
-    # Flush so a second audit() in the same transaction sees this sequence.
-    db.flush()
+    for _ in range(3):
+        previous = (
+            db.query(AuditLog)
+            .filter(AuditLog.hash.isnot(None))
+            .order_by(AuditLog.seq.desc(), AuditLog.ts.desc())
+            .first()
+        )
+        seq = int(previous.seq or 0) + 1 if previous is not None else 1
+        prev_hash = previous.hash if previous is not None and previous.hash else GENESIS_HASH
+        ts = now_ms()
+        row_id = new_id("aud")
+        row = AuditLog(
+            id=row_id,
+            seq=seq,
+            ts=ts,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            action=action,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            before=before,
+            after=after,
+            request_id=request_id,
+            prev_hash=prev_hash,
+        )
+        row.hash = compute_hash(
+            row_id=row_id,
+            seq=seq,
+            ts=ts,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            action=action,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            before=before,
+            after=after,
+            request_id=request_id,
+            prev_hash=prev_hash,
+        )
+        try:
+            with db.begin_nested():
+                db.add(row)
+                db.flush()
+            break
+        except IntegrityError:
+            db.expire_all()
+    else:
+        raise RuntimeError("could not append audit row after concurrent sequence conflict")
     if commit:
         db.commit()
     return row

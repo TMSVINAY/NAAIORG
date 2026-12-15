@@ -67,6 +67,35 @@ def test_verify_repository_unknown_branch(monkeypatch):
         service.verify_repository("https://github.com/owner/name", branch="does-not-exist")
 
 
+def test_verify_repository_passes_project_token_to_branch_lookup(monkeypatch):
+    seen = {}
+
+    def fake_request(method, path, token, **kwargs):
+        if path == "/repos/owner/name":
+            return httpx.Response(200, json={"default_branch": "main"})
+        if path == "/repos/owner/name/branches/main":
+            return httpx.Response(200, json={"commit": {"sha": "sha-main"}})
+        if path.startswith("/repos/owner/name/git/trees/sha-main"):
+            return httpx.Response(200, json={"tree": [], "truncated": False})
+        if path.startswith("/repos/owner/name/contents?ref=main"):
+            return httpx.Response(200, json=[
+                {"path": "README.md", "type": "file"},
+            ])
+        raise AssertionError(path)
+
+    def fake_branches(repo_url, limit=300, token=None):
+        seen["token"] = token
+        return ["main"]
+
+    monkeypatch.setattr(service, "_request", fake_request)
+    monkeypatch.setattr(service, "list_repository_branches", fake_branches)
+    service.verify_repository(
+        "https://github.com/owner/name",
+        token="project-specific-token",
+    )
+    assert seen["token"] == "project-specific-token"
+
+
 def test_verify_endpoint_passes_branch(client, monkeypatch):
     import app.intake.router as intake_router
 

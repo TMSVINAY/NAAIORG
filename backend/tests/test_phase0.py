@@ -5,13 +5,17 @@ from __future__ import annotations
 import os
 import sqlite3
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 from fastapi.testclient import TestClient
 
+from app.auth import router as auth_router
 from app.audit.service import audit, verify_audit_chain
 from app.db import db_session
 from app.governance.authority import decision_for
+from app.governance import secrets as secret_service
 from app.models import Approval, AuditLog, Secret
 
 CEO_EMAIL = os.environ["ORCH_CEO_EMAIL"]
@@ -215,6 +219,25 @@ def test_audit_chain_detects_tampering_then_recovers_when_restored(client):
     assert checked.json()["ok"] is True
 
 
+def test_audit_chain_survives_concurrent_appends(client):
+    def append(index):
+        with db_session() as db:
+            audit(
+                db,
+                "test.concurrent_audit",
+                actor_type="system",
+                actor_id="pytest",
+                entity_type="test",
+                entity_id=str(index),
+            )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(append, range(12)))
+
+    with db_session() as db:
+        assert verify_audit_chain(db)["ok"] is True
+
+
 # ---------------------------------------------------------------------------
 # Encrypted secrets
 # ---------------------------------------------------------------------------
@@ -243,6 +266,37 @@ def test_encrypted_secret_round_trip_and_no_plaintext_at_rest(client):
 
     assert client.delete(f"/api/governance/secrets/{name}").status_code == 200
     assert client.post(f"/api/governance/secrets/{name}/reveal").status_code == 404
+
+
+def test_secret_key_creation_races_to_one_key(tmp_path):
+    path = tmp_path / "secrets.key"
+    barrier = Barrier(2)
+
+    def create(key):
+        barrier.wait()
+        return secret_service._create_key_atomic(path, key)
+
+    keys = (bytes(range(32)), bytes(range(32, 64)))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(create, keys))
+
+    assert results[0] == results[1]
+    assert secret_service._read_key(path) == results[0]
+
+
+def test_login_failure_cache_is_bounded_and_atomic(monkeypatch):
+    monkeypatch.setattr(auth_router, "_MAX_ENTRIES", 2)
+    with auth_router._FAILURES_LOCK:
+        auth_router._FAILURES.clear()
+
+    email = f"locked-{uuid.uuid4().hex[:8]}@test.local"
+    for _ in range(auth_router._MAX_FAILURES):
+        assert auth_router._record_failure(email) is False
+    assert auth_router._record_failure(email) is True
+
+    for suffix in ("a", "b", "c"):
+        assert auth_router._record_failure(f"{suffix}@test.local") is False
+    assert len(auth_router._FAILURES) == 2
 
 
 # ---------------------------------------------------------------------------

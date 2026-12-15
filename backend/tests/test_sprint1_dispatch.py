@@ -165,53 +165,51 @@ def _execution(db, task, agent, model="opencode/worker-free") -> TaskExecution:
     return exe
 
 
-def test_rate_limit_backoff_advances_fallback_chain(iso, monkeypatch):
+def test_rate_limit_fails_on_first_failure_and_advances_fallback(iso, monkeypatch):
     monkeypatch.setattr(service, "get_settings", _settings_stub)
     with iso() as db:
         agent = _agent("backend-developer")
         db.add(agent)
         db.commit()
         task = _task(db, _project(db), agent)
-        before = now_ms()
         service._fail(db, task, agent, _execution(db, task, agent),
                       "HTTP 429 FreeUsageLimitError: free-limit reached", "ses_1")
         db.commit()
         db.refresh(task)
-        assert task.status == "backlog"
-        assert task.next_attempt_at is not None
-        assert task.next_attempt_at >= before + 45_000
+        # First failure stops the task; no retry is scheduled.
+        assert task.status == "failed"
+        assert task.next_attempt_at is None
         assert task.model_override == "opencode/a-free"
-        assert "[auto-ratelimit:1]" in (task.blocked_reason or "")
+        assert "free-limit reached" in (task.blocked_reason or "")
 
-        # Second 429: tag increments and the chain advances again.
+        # A later failure still advances the fallback chain.
         service._fail(db, task, agent, _execution(db, task, agent, "opencode/a-free"),
                       "429 rate limit", "ses_2")
         db.commit()
         db.refresh(task)
+        assert task.status == "failed"
+        assert task.next_attempt_at is None
         assert task.model_override == "opencode/b-free"
-        assert "[auto-ratelimit:2]" in (task.blocked_reason or "")
 
 
-def test_transient_error_backs_off_without_model_change(iso, monkeypatch):
+def test_transient_error_fails_on_first_failure(iso, monkeypatch):
     monkeypatch.setattr(service, "get_settings", _settings_stub)
     with iso() as db:
         agent = _agent("backend-developer")
         db.add(agent)
         db.commit()
         task = _task(db, _project(db), agent)
-        before = now_ms()
         service._fail(db, task, agent, _execution(db, task, agent),
                       "connection reset by peer", "ses_3")
         db.commit()
         db.refresh(task)
-        assert task.status == "backlog"
-        assert task.next_attempt_at is not None
-        assert task.next_attempt_at >= before + 3_500
+        assert task.status == "failed"
+        assert task.next_attempt_at is None
         assert task.model_override is None
-        assert "[auto-transient:1]" in (task.blocked_reason or "")
+        assert "connection reset by peer" in (task.blocked_reason or "")
 
 
-def test_permanent_error_keeps_retry_but_with_small_delay(iso, monkeypatch):
+def test_permanent_error_fails_on_first_failure(iso, monkeypatch):
     monkeypatch.setattr(service, "get_settings", _settings_stub)
     with iso() as db:
         agent = _agent("backend-developer")
@@ -222,9 +220,9 @@ def test_permanent_error_keeps_retry_but_with_small_delay(iso, monkeypatch):
                       "no structured === TASK REPORT ===", "ses_4")
         db.commit()
         db.refresh(task)
-        assert task.status == "backlog"
-        assert task.next_attempt_at is not None
-        assert (task.blocked_reason or "") == ""  # no retry tag added for permanent errors
+        assert task.status == "failed"
+        assert task.next_attempt_at is None
+        assert "no structured === TASK REPORT ===" in (task.blocked_reason or "")
 
 
 def test_ready_tasks_respects_retry_cooldown(iso):

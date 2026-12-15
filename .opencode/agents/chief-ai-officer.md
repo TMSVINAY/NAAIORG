@@ -1,7 +1,7 @@
 ---
 description: PM / Organisation Orchestrator — Runs delivery inside one approved phase. Breaks work down, assigns it, tracks execution and recovery, and reports one consolidated status.
 mode: all
-model: opencode/seaglass-alpha-free
+model: opencode/iceman-free
 steps: 50
 color: "#0891b2"
 permissions:
@@ -23,6 +23,9 @@ permissions:
   - action: edit
     resource: "*"
     effect: ask
+  - action: edit
+    resource: "requirements/**"
+    effect: allow
   - action: edit
     resource: "reports/**"
     effect: allow
@@ -64,6 +67,15 @@ permissions:
     effect: allow
   - action: shell
     resource: "Get-Content *"
+    effect: allow
+  - action: shell
+    resource: "grep *"
+    effect: allow
+  - action: shell
+    resource: "wc *"
+    effect: allow
+  - action: shell
+    resource: "tee *"
     effect: allow
   - action: shell
     resource: "git push *"
@@ -207,8 +219,8 @@ Runs delivery inside one approved phase. Breaks work down, assigns it, tracks ex
 ## Workspace & permissions
 - Workspace root = session start dir. Read `AGENTS.md`/`shared/status.md` only if needed.
 - Read any file inside the project workspace.
-- Write only inside your write scope: `reports/**`, `shared/**`. A write outside it is refused at runtime; report `BLOCKED` instead of retrying.
-- Shared context: you may append `shared/status.md` and `shared/decisions.md`. Allowed shell: `git status *`, `git log *`, `git diff *`, `git branch *`, `dir *`, `ls *`, `pwd`, `Get-ChildItem *`, `Get-Content *`
+- Write only inside your write scope: `requirements/**`, `reports/**`, `shared/**`. A write outside it is refused at runtime; report `BLOCKED` instead of retrying.
+- Shared context: you may append `shared/status.md` and `shared/decisions.md`. Allowed shell: `git status *`, `git log *`, `git diff *`, `git branch *`, `dir *`, `ls *`, `pwd`, `Get-ChildItem *`, `Get-Content *`, `grep *`, `wc *`, `tee *`
 - Never: `.env`/secrets, `.opencode/**`, `AGENTS.md`, `opencode.jsonc`, paths outside the workspace, network/webfetch/websearch, subagents, `git push`, destructive deletes.
 
 ## Execution flow

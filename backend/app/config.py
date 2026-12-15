@@ -53,9 +53,9 @@ def _env_list(name: str, default: list[str]) -> list[str]:
 DEFAULT_MODEL_FALLBACKS = (
     "opencode/hy4-flash-free",
     "opencode/iceman-free",
-    "opencode/flint-40b-free",
+    "opencode/flint-v1.1-free",
     "opencode/nemotron-3.5-lightning-free",
-    "opencode/beam-free",
+    "opencode/deepseek-v4.1-flash-free",
     "opencode/big-pickle",
 )
 
@@ -198,7 +198,7 @@ def get_settings() -> Settings:
 # Default model tiers. All are verified zero-cost on this machine
 # (see docs/milestone-1/01-environment-assessment.md).
 DEFAULT_MODEL_TIERS: dict[str, str] = {
-    "manager": "opencode/seaglass-alpha-free",
+    "manager": "opencode/iceman-free",
     "architect": "opencode/tidepool-alpha-free",
     "worker": "opencode/deepseek-v4.1-flash-free",
 }

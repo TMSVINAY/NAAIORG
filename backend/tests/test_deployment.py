@@ -68,6 +68,27 @@ def test_allow_listed_files_are_readable(tmp_path):
     assert "Frontend URL" in login["content"]
 
 
+def test_symlink_cannot_escape_project_workspace(tmp_path):
+    project_root = tmp_path / "project"
+    sibling_root = tmp_path / "project2"
+    project_root.mkdir()
+    sibling_root.mkdir()
+    (sibling_root / "login.txt").write_text("sibling secret\n", encoding="utf-8")
+    try:
+        (project_root / "login.txt").symlink_to(sibling_root / "login.txt")
+    except OSError:
+        pytest.skip("symlink creation is not available")
+    project = Project(
+        id=f"prj_{uuid.uuid4().hex[:12]}",
+        name="Deploy",
+        slug=f"deploy-{uuid.uuid4().hex[:8]}",
+        status="release_review",
+        workspace_path=str(project_root),
+    )
+    with pytest.raises(PermissionError):
+        service.read_deployment_file(project, "login.txt")
+
+
 def test_inspect_reports_files_and_checklist(tmp_path):
     _package(tmp_path)
     project = _project(tmp_path)

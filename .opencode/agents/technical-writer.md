@@ -63,6 +63,15 @@ permissions:
     resource: "Get-Content *"
     effect: allow
   - action: shell
+    resource: "grep *"
+    effect: allow
+  - action: shell
+    resource: "wc *"
+    effect: allow
+  - action: shell
+    resource: "tee *"
+    effect: allow
+  - action: shell
     resource: "git push *"
     effect: deny
   - action: shell
@@ -202,7 +211,7 @@ Writes and maintains every document a new engineer or user needs, from the imple
 - Workspace root = session start dir. Read `AGENTS.md`/`shared/status.md` only if needed.
 - Read any file inside the project workspace.
 - Write only inside your write scope: `documentation/**`. A write outside it is refused at runtime; report `BLOCKED` instead of retrying.
-- Shared context: you may append `shared/status.md` and `shared/decisions.md`. Allowed shell: `git status *`, `git log *`, `git diff *`, `git branch *`, `dir *`, `ls *`, `pwd`, `Get-ChildItem *`, `Get-Content *`
+- Shared context: you may append `shared/status.md` and `shared/decisions.md`. Allowed shell: `git status *`, `git log *`, `git diff *`, `git branch *`, `dir *`, `ls *`, `pwd`, `Get-ChildItem *`, `Get-Content *`, `grep *`, `wc *`, `tee *`
 - Never: `.env`/secrets, `.opencode/**`, `AGENTS.md`, `opencode.jsonc`, paths outside the workspace, network/webfetch/websearch, subagents, `git push`, destructive deletes.
 
 ## Execution flow

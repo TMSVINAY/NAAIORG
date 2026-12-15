@@ -72,22 +72,16 @@ permissions:
     resource: "Get-Content *"
     effect: allow
   - action: shell
-    resource: "python *"
-    effect: allow
-  - action: shell
-    resource: "python3 *"
-    effect: allow
-  - action: shell
     resource: "pytest *"
     effect: allow
   - action: shell
-    resource: "node *"
+    resource: "tee *"
     effect: allow
   - action: shell
-    resource: "npm *"
+    resource: "grep *"
     effect: allow
   - action: shell
-    resource: "npx *"
+    resource: "wc *"
     effect: allow
   - action: shell
     resource: "Get-Content *"
@@ -237,7 +231,7 @@ Implements schemas and migrations from the approved design, and verifies integri
 - Workspace root = session start dir. Read `AGENTS.md`/`shared/status.md` only if needed.
 - Read any file inside the project workspace.
 - Write only inside your write scope: `database/**`, `backend/migrations/**`. A write outside it is refused at runtime; report `BLOCKED` instead of retrying.
-- Shared context: you may append `shared/status.md` and `shared/decisions.md`. Allowed shell: `git status *`, `git log *`, `git diff *`, `git branch *`, `git add *`, `git commit *`, `dir *`, `ls *`, `pwd`, `Get-ChildItem *`, `Get-Content *`, `python *`, `python3 *`, `pytest *`, `node *`, `npm *`, `npx *`, `Get-Content *`, `Select-String *`
+- Shared context: you may append `shared/status.md` and `shared/decisions.md`. Allowed shell: `git status *`, `git log *`, `git diff *`, `git branch *`, `git add *`, `git commit *`, `dir *`, `ls *`, `pwd`, `Get-ChildItem *`, `Get-Content *`, `pytest *`, `tee *`, `grep *`, `wc *`, `Get-Content *`, `Select-String *`
 - Never: `.env`/secrets, `.opencode/**`, `AGENTS.md`, `opencode.jsonc`, paths outside the workspace, network/webfetch/websearch, subagents, `git push`, destructive deletes.
 
 ## Execution flow

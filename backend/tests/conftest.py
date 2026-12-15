@@ -25,6 +25,7 @@ os.environ["ORCH_BACKUP_DIR"] = str(_TMP / "backups")
 os.environ["ORCH_BOOTSTRAP_PASSWORD_FILE"] = str(_TMP / "bootstrap-ceo-password.txt")
 os.environ["ORCH_COOKIE_SECURE"] = "0"
 os.environ["ORCH_CHECKPOINT_DIR"] = str(_TMP / "checkpoints")
+os.environ["REQUIREMENT_READ_ROOTS"] = tempfile.gettempdir()
 
 CEO_EMAIL = os.environ["ORCH_CEO_EMAIL"]
 CEO_PASSWORD = os.environ["ORCH_CEO_PASSWORD"]

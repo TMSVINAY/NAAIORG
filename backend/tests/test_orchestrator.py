@@ -304,7 +304,8 @@ async def test_execute_task_retry_on_missing_report(iso, tmp_path):
         consumer.cancel()
     with iso() as db:
         t = db.query(Task).filter_by(id=ids[0]).first()
-        assert t.status == "backlog" and t.attempt_count == 1
+        # First failure stops the task; review starts from _recover_tasks.
+        assert t.status == "failed" and t.attempt_count == 1
         assert db.query(TaskExecution).filter_by(task_id=t.id).first().status == "failed"
 
 

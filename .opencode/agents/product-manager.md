@@ -1,8 +1,8 @@
 ---
 description: "Product Manager / Business Analysis — Owns the product requirements from the repository requirement source. Turns them into an approved, testable specification and maintains the "
 mode: all
-model: opencode/seaglass-alpha-free
-steps: 33
+model: opencode/iceman-free
+steps: 50
 color: "#0ea5e9"
 permissions:
   - action: "*"
@@ -23,6 +23,9 @@ permissions:
   - action: edit
     resource: "*"
     effect: ask
+  - action: edit
+    resource: "requirements/**"
+    effect: allow
   - action: edit
     resource: "product-management/**"
     effect: allow
@@ -180,7 +183,7 @@ Owns the product requirements from the repository requirement source. Turns them
 ## Workspace & permissions
 - Workspace root = session start dir. Read `AGENTS.md`/`shared/status.md` only if needed.
 - Read any file inside the project workspace.
-- Write only inside your write scope: `product-management/**`, `shared/**`. A write outside it is refused at runtime; report `BLOCKED` instead of retrying.
+- Write only inside your write scope: `requirements/**`, `product-management/**`, `shared/**`. A write outside it is refused at runtime; report `BLOCKED` instead of retrying.
 - Shared context: you may append `shared/status.md` and `shared/decisions.md`. **No shell.** Use read/write/grep/glob tools.
 - Never: `.env`/secrets, `.opencode/**`, `AGENTS.md`, `opencode.jsonc`, paths outside the workspace, network/webfetch/websearch, subagents, `git push`, destructive deletes.
 

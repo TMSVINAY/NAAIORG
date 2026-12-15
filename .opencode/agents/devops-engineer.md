@@ -78,21 +78,6 @@ permissions:
     resource: "Get-ChildItem *"
     effect: allow
   - action: shell
-    resource: "python *"
-    effect: allow
-  - action: shell
-    resource: "python3 *"
-    effect: allow
-  - action: shell
-    resource: "node *"
-    effect: allow
-  - action: shell
-    resource: "npm *"
-    effect: allow
-  - action: shell
-    resource: "npx *"
-    effect: allow
-  - action: shell
     resource: "docker *"
     effect: allow
   - action: shell
@@ -109,6 +94,15 @@ permissions:
     effect: allow
   - action: shell
     resource: "Get-Content *"
+    effect: allow
+  - action: shell
+    resource: "tee *"
+    effect: allow
+  - action: shell
+    resource: "grep *"
+    effect: allow
+  - action: shell
+    resource: "wc *"
     effect: allow
   - action: shell
     resource: "git push *"
@@ -252,7 +246,7 @@ Builds and operates the delivery path: containers, pipelines, environments, heal
 - Workspace root = session start dir. Read `AGENTS.md`/`shared/status.md` only if needed.
 - Read any file inside the project workspace.
 - Write only inside your write scope: `devops/**`, `deployment/**`, `reports/**`, `docker-compose*`, `Dockerfile*`, `.env.example`. A write outside it is refused at runtime; report `BLOCKED` instead of retrying.
-- Shared context: you may append `shared/status.md` and `shared/decisions.md`. Allowed shell: `git status *`, `git log *`, `git diff *`, `git add *`, `git commit *`, `dir *`, `ls *`, `pwd`, `Get-ChildItem *`, `python *`, `python3 *`, `node *`, `npm *`, `npx *`, `docker *`, `docker-compose *`, `mkdir *`, `New-Item *`, `Test-Path *`, `Get-Content *`
+- Shared context: you may append `shared/status.md` and `shared/decisions.md`. Allowed shell: `git status *`, `git log *`, `git diff *`, `git add *`, `git commit *`, `dir *`, `ls *`, `pwd`, `Get-ChildItem *`, `docker *`, `docker-compose *`, `mkdir *`, `New-Item *`, `Test-Path *`, `Get-Content *`, `tee *`, `grep *`, `wc *`
 - Never: `.env`/secrets, `.opencode/**`, `AGENTS.md`, `opencode.jsonc`, paths outside the workspace, network/webfetch/websearch, subagents, `git push`, destructive deletes.
 
 ## Execution flow

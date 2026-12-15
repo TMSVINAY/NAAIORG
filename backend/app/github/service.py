@@ -198,7 +198,7 @@ def verify_repository(repo_url: str, branch: Optional[str] = None,
     default_branch = data.get("default_branch") or "main"
 
     # Remote branches and the branch the user selected (defaults to the repo default).
-    branches = list_repository_branches(repo_url)
+    branches = list_repository_branches(repo_url, token=token)
     selected_branch = (branch or "").strip() or default_branch
     if branches and selected_branch not in branches:
         raise GitHubError(

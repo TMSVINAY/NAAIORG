@@ -1123,7 +1123,7 @@ def _top_recovery_in_flight(db: Session, project_id: str, phase: Optional[str]) 
     return db.query(Task.id).filter(
         Task.project_id == project_id,
         Task.task_key.like(f"{prefix}%"),
-        Task.status != "completed",
+        Task.status.in_(("backlog", "assigned", "in_progress", "under_review", "testing")),
     ).first() is not None
 
 
@@ -2327,7 +2327,7 @@ def _fail(db: Session, task: Task, agent: Agent, exe: TaskExecution, reason: str
     # filter on their transition.
     fail_owner_instance = None if exe.instance_id is None else _instance_id
     fail_owner_epoch = None if exe.instance_id is None else expected_epoch
-    applied = fail_execution(db, exe, reason, retry=True,
+    applied = fail_execution(db, exe, reason, retry=False,
                             owner_instance_id=fail_owner_instance,
                             owner_epoch=fail_owner_epoch)
     if not applied:
@@ -2344,76 +2344,30 @@ def _fail(db: Session, task: Task, agent: Agent, exe: TaskExecution, reason: str
         db.rollback()
         return
     agent.last_action = f"failed {task.task_key}: {reason[:150]}"
-    settings = get_settings()
+    task.status = "failed"
+    task.next_attempt_at = None
+    task.blocked_reason = reason[:500]
 
-    # 429 / quota: cool down with exponential backoff and move down the model
-    # fallback chain instead of immediately hammering the same provider.
+    # A failure enters recovery immediately. Rate limits still advance the
+    # configured model fallback so the recovery review can retry a different
+    # provider model.
     if kind == "rate_limit":
-        attempts = _tag_count(task.blocked_reason, "auto-ratelimit")
-        if attempts < settings.max_rate_limit_retries:
-            delay = min(settings.rate_limit_delay_s * (2 ** attempts),
-                        settings.rate_limit_max_delay_s)
-            delay = _jittered(delay)
-            task.status = "backlog"
-            task.ready_at = now_ms()
-            task.next_attempt_at = now_ms() + int(delay * 1000)
-            task.blocked_reason = _set_tag(task.blocked_reason, "auto-ratelimit", attempts + 1)
-            fallback = _fallback_model(
-                exe.model_used or task.model_override or agent.model_id
-            )
-            if fallback:
-                task.model_override = fallback
-            emit(
-                db, "task.retry",
-                f"{task.task_key}: rate limited; retrying in {int(delay)}s"
-                + (f" on {fallback}" if fallback else ""),
-                project_id=task.project_id, agent_id=agent.id, task_id=task.id,
-                session_id=session_id,
-                payload={"delay_s": int(delay), "model": fallback}, commit=False,
-            )
-            return
-        task.status = "failed"
-        task.next_attempt_at = None
-        task.blocked_reason = f"{reason[:400]} [rate-limit exhausted]"
-        emit(db, "task.failed",
-             f"{task.task_key} failed: provider rate limit exhausted",
-             project_id=task.project_id, agent_id=agent.id, task_id=task.id,
-             session_id=session_id, commit=False)
-        return
-
-    if kind == "transient":
-        attempts = _tag_count(task.blocked_reason, "auto-transient")
-        if attempts < 2:  # allow up to 2 transient auto-retries
-            delay = min(settings.retry_base_delay_s * (2 ** attempts),
-                        settings.retry_max_delay_s)
-            delay = _jittered(delay)
-            task.status = "backlog"
-            task.ready_at = now_ms()
-            task.next_attempt_at = now_ms() + int(delay * 1000)
-            task.blocked_reason = _set_tag(task.blocked_reason, "auto-transient", attempts + 1)
-            emit(db, "task.retry",
-                 f"{task.task_key}: transient error, retrying in {int(delay)}s",
-                 project_id=task.project_id, agent_id=agent.id, task_id=task.id,
-                 session_id=session_id, payload={"delay_s": int(delay)}, commit=False)
-            return
-
-    exhausted = (task.attempt_count or 0) >= (task.max_attempts or 3)
-    if exhausted:
-        task.status = "failed"
-        task.next_attempt_at = None
-        task.blocked_reason = reason[:500]
-        emit(db, "task.failed", f"{task.task_key} failed permanently: {reason[:200]}",
-             project_id=task.project_id, agent_id=agent.id, task_id=task.id,
-             session_id=session_id, commit=False)
-    else:
-        delay = _jittered(settings.retry_base_delay_s)
-        task.status = "backlog"
-        task.ready_at = now_ms()
-        task.next_attempt_at = now_ms() + int(delay * 1000)
-        emit(db, "task.retry",
-             f"{task.task_key} failed; retrying in {int(delay)}s ({reason[:120]})",
-             project_id=task.project_id, agent_id=agent.id, task_id=task.id,
-             session_id=session_id, payload={"delay_s": int(delay)}, commit=False)
+        fallback = _fallback_model(
+            exe.model_used or task.model_override or agent.model_id
+        )
+        if fallback:
+            task.model_override = fallback
+    emit(
+        db,
+        "task.failed",
+        f"{task.task_key} failed: {reason[:200]}",
+        project_id=task.project_id,
+        agent_id=agent.id,
+        task_id=task.id,
+        session_id=session_id,
+        payload={"kind": kind, "model": task.model_override},
+        commit=False,
+    )
 
 
 def _fail_db(task_id: str, agent_id: str, reason: str) -> None:

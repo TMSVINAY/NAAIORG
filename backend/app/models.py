@@ -1090,6 +1090,7 @@ class AuditLog(Base):
     __table_args__ = (
         Index("ix_audit_entity", "entity_type", "entity_id"),
         Index("ix_audit_seq", "seq"),
+        UniqueConstraint("seq", name="uq_audit_seq"),
     )
 
     id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("aud"))

@@ -224,7 +224,9 @@ def read_deployment_file(project: Project, rel_path: str) -> dict[str, Any]:
     if rel.is_absolute() or ".." in rel.parts:
         raise PermissionError("path must be relative to the project workspace")
     target = (root / rel).resolve()
-    if not str(target).startswith(str(root)):
+    try:
+        target.relative_to(root)
+    except ValueError:
         raise PermissionError("path outside project workspace")
     if _is_secret_file(target) or not _viewable(rel):
         raise PermissionError("file is not an allow-listed deployment document")

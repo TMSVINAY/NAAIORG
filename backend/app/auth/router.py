@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import time
+import threading
+from collections import OrderedDict
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -33,20 +35,45 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 # Simple in-process login throttling. Adequate for a single-node local console;
 # a distributed deployment should move this to Redis/DB.
-_FAILURES: dict[str, list[float]] = {}
+_FAILURES: OrderedDict[str, list[float]] = OrderedDict()
+_FAILURES_LOCK = threading.Lock()
 _WINDOW_S = 300.0
 _MAX_FAILURES = 5
+_MAX_ENTRIES = 10_000
 
 
 def _locked(email: str) -> bool:
     now = time.time()
-    recent = [t for t in _FAILURES.get(email, []) if now - t < _WINDOW_S]
-    _FAILURES[email] = recent
-    return len(recent) >= _MAX_FAILURES
+    with _FAILURES_LOCK:
+        recent = [t for t in _FAILURES.get(email, []) if now - t < _WINDOW_S]
+        if recent:
+            _FAILURES[email] = recent
+            _FAILURES.move_to_end(email)
+        else:
+            _FAILURES.pop(email, None)
+        return len(recent) >= _MAX_FAILURES
 
 
-def _record_failure(email: str) -> None:
-    _FAILURES.setdefault(email, []).append(time.time())
+def _record_failure(email: str) -> bool:
+    """Atomically check and record one failure; return True when now locked."""
+    now = time.time()
+    with _FAILURES_LOCK:
+        recent = [t for t in _FAILURES.get(email, []) if now - t < _WINDOW_S]
+        if len(recent) >= _MAX_FAILURES:
+            _FAILURES[email] = recent
+            _FAILURES.move_to_end(email)
+            return True
+        recent.append(now)
+        _FAILURES[email] = recent
+        _FAILURES.move_to_end(email)
+        while len(_FAILURES) > _MAX_ENTRIES:
+            _FAILURES.popitem(last=False)
+        return False
+
+
+def _clear_failures(email: str) -> None:
+    with _FAILURES_LOCK:
+        _FAILURES.pop(email, None)
 
 
 class LoginRequest(BaseModel):
@@ -90,7 +117,7 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
         raise HTTPException(status_code=429, detail="too many failed logins; try again later")
     user = authenticate(db, email, payload.password)
     if user is None:
-        _record_failure(email)
+        locked = _record_failure(email)
         audit(
             db,
             "auth.login_failed",
@@ -101,8 +128,10 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
             request_id=request.headers.get("x-request-id"),
             commit=True,
         )
+        if locked:
+            raise HTTPException(status_code=429, detail="too many failed logins; try again later")
         raise HTTPException(status_code=401, detail="invalid email or password")
-    _FAILURES.pop(email, None)
+    _clear_failures(email)
     raw, session = create_session(
         db,
         user,

@@ -111,7 +111,7 @@ def main() -> int:
     con = sqlite3.connect(db_path)
     try:
         revision = con.execute("select version_num from alembic_version").fetchone()[0]
-        assert revision == "e7c3d1a9b5f2", revision
+        assert revision == "g1a2b3c4d5e6", revision
         states = dict(con.execute("select id, state from task_executions").fetchall())
         assert states == {
             "exe_run": "running",

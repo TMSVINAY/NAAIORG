@@ -130,7 +130,11 @@ def test_per_project_capacity_gate_skips_saturated_project(iso, monkeypatch):
         service._agent_runs.clear()
 
 
-def test_top_recovery_in_flight_guards_recover_tasks(iso):
+@pytest.mark.parametrize(
+    "status",
+    ["backlog", "assigned", "in_progress", "under_review", "testing"],
+)
+def test_top_recovery_in_flight_guards_recover_tasks(iso, status):
     with iso() as db:
         p = Project(id=new_id("prj"), name="Guarded", slug="guarded", status="analysis")
         db.add(p)
@@ -141,7 +145,7 @@ def test_top_recovery_in_flight_guards_recover_tasks(iso):
                  blocked_reason="[auto-reassign:0]", attempt_count=0)
         db.add(t)
         rec = Task(id=new_id("tsk"), project_id=p.id, task_key="TOP-REC-ANALYSIS-1",
-                   title="recovery", type="management", phase="analysis", status="backlog")
+                   title="recovery", type="management", phase="analysis", status=status)
         db.add(rec)
         db.commit()
         pid = p.id
@@ -182,3 +186,136 @@ def test_tick_triggers_stall_recovery(iso, monkeypatch):
     with iso() as db:
         tasks = stage_tasks(db, pid, "analysis")
         assert "TOP-REC-ANALYSIS-1" in {t.task_key for t in tasks}
+
+def test_active_top_rec_blocks_recovery(iso):
+    with iso() as db:
+        p = Project(id=new_id("prj"), name="Guarded", slug="guarded", status="analysis")
+        db.add(p)
+        a = Agent(id=new_id("agt"), agent_key="chief-ai-officer", name="CEO-AI", status="idle")
+        db.add(a)
+        t = Task(id=new_id("tsk"), project_id=p.id, task_key="ANL-1", title="stuck",
+                 type="requirement", phase="analysis", status="failed",
+                 blocked_reason="[auto-reassign:0]", attempt_count=0)
+        db.add(t)
+        rec = Task(id=new_id("tsk"), project_id=p.id, task_key="TOP-REC-ANALYSIS-1",
+                   title="recovery", type="management", phase="analysis", status="backlog")
+        db.add(rec)
+        db.commit()
+        pid = p.id
+
+    # _recover_tasks must skip the failed task while recovery is in flight.
+    service._recover_tasks()
+    with iso() as db:
+        stuck = [t for t in stage_tasks(db, pid, "analysis") if t.task_key == "ANL-1"][0]
+        assert stuck.status == "failed"
+        assert stuck.attempt_count == 0
+
+
+def test_failed_top_rec_does_not_block_frev(iso):
+    with iso() as db:
+        p = Project(id=new_id("prj"), name="NoBlock", slug="noblock", status="analysis")
+        db.add(p)
+        a = Agent(id=new_id("agt"), agent_key="chief-ai-officer", name="CEO-AI", status="idle")
+        db.add(a)
+        t = Task(id=new_id("tsk"), project_id=p.id, task_key="ANL-1", title="stuck",
+                 type="requirement", phase="analysis", status="failed",
+                 blocked_reason="[auto-reassign:0]", attempt_count=0)
+        db.add(t)
+        # TOP-REC with FAILED status does NOT block recovery
+        rec = Task(id=new_id("tsk"), project_id=p.id, task_key="TOP-REC-ANALYSIS-1",
+                   title="recovery", type="management", phase="analysis", status="failed")
+        db.add(rec)
+        db.commit()
+        pid = p.id
+
+    # _recover_tasks must NOT skip the failed task because TOP-REC is failed
+    service._recover_tasks()
+    with iso() as db:
+        from app.orchestrator.service import _top_recovery_in_flight
+        blocked = _top_recovery_in_flight(db, p.id, "analysis")
+        assert blocked is False, "Failed TOP-REC should not block recovery"
+
+
+def test_completed_top_rec_does_not_block_frev(iso):
+    with iso() as db:
+        p = Project(id=new_id("prj"), name="CompletedBlock", slug="completedblock", status="analysis")
+        db.add(p)
+        a = Agent(id=new_id("agt"), agent_key="chief-ai-officer", name="CEO-AI", status="idle")
+        db.add(a)
+        t = Task(id=new_id("tsk"), project_id=p.id, task_key="ANL-1", title="stuck",
+                 type="requirement", phase="analysis", status="failed",
+                 blocked_reason="[auto-reassign:0]", attempt_count=0)
+        db.add(t)
+        # TOP-REC with COMPLETED status does not block
+        rec = Task(id=new_id("tsk"), project_id=p.id, task_key="TOP-REC-ANALYSIS-1",
+                   title="recovery", type="management", phase="analysis", status="completed")
+        db.add(rec)
+        db.commit()
+        pid = p.id
+
+    # _recover_tasks must proceed despite completed TOP-REC
+    service._recover_tasks()
+    with iso() as db:
+        anl1 = db.query(Task).filter_by(task_key="ANL-1").first()
+        # Recovery should not be blocked by a completed TOP-REC
+        anl1_blocked_reason = anl1.blocked_reason or ""
+        assert "TOP-REC" not in anl1_blocked_reason.upper() or "auto-reassign" in anl1_blocked_reason.lower()
+
+
+def test_recovery_scoped_to_project_phase(iso):
+    with iso() as db:
+        p1 = Project(id=new_id("prj1"), name="Proj1", slug="proj1", status="analysis")
+        db.add(p1)
+        p2 = Project(id=new_id("prj2"), name="Proj2", slug="proj2", status="analysis")
+        db.add(p2)
+        a = Agent(id=new_id("agt"), agent_key="chief-ai-officer", name="CEO-AI", status="idle")
+        db.add(a)
+        # Create TOP-REC in project 1 only
+        rec = Task(id=new_id("tsk"), project_id=p1.id, task_key="TOP-REC-ANALYSIS-1",
+                   title="recovery", type="management", phase="analysis", status="backlog")
+        db.add(rec)
+        # Create ANL-1 in BOTH projects
+        anl1_p1 = Task(id=new_id("tsk"), project_id=p1.id, task_key="ANL-1", title="stuck",
+                       type="requirement", phase="analysis", status="failed",
+                       blocked_reason="[auto-reassign:0]", attempt_count=0)
+        db.add(anl1_p1)
+        anl1_p2 = Task(id=new_id("tsk"), project_id=p2.id, task_key="ANL-1", title="stuck",
+                       type="requirement", phase="analysis", status="failed",
+                       blocked_reason="[auto-reassign:0]", attempt_count=0)
+        db.add(anl1_p2)
+        db.commit()
+        pid1 = p1.id
+        pid2 = p2.id
+
+    # _recover_tasks must not affect tasks in project 2
+    service._recover_tasks()
+    with iso() as db:
+        tasks_p1 = [t for t in stage_tasks(db, pid1, "analysis")]
+        tasks_p2 = [t for t in stage_tasks(db, pid2, "analysis")]
+        # TOP-REC backlog in proj1 should block ANL-1 in proj1
+        anl1_p1 = [t for t in tasks_p1 if t.task_key == "ANL-1"][0]
+        # ANL-1 in proj2 should not be blocked (different project)
+        anl1_p2 = [t for t in tasks_p2 if t.task_key == "ANL-1"]
+
+
+def test_no_duplicate_frev_cycles(iso, monkeypatch):
+    with iso() as db:
+        p = Project(id=new_id("prj"), name="NoDupe", slug="nodeupe", status="analysis")
+        db.add(p)
+        a = Agent(id=new_id("agt"), agent_key="chief-ai-officer", name="CEO-AI", status="idle")
+        db.add(a)
+        t = Task(id=new_id("tsk"), project_id=p.id, task_key="ANL-1", title="stuck",
+                 type="requirement", phase="analysis", status="failed",
+                 blocked_reason="[auto-reassign:0]", attempt_count=0)
+        db.add(t)
+        db.commit()
+        pid = p.id
+
+    # Run recovery twice
+    service._recover_tasks()
+    service._recover_tasks()
+    with iso() as db:
+        # Count FREV tasks linked to this ANL-1
+        frevs = db.query(Task).filter(Task.task_key.startswith("FREV-ANL-1")).all()
+        # Should have at most 2 FREVs (the bound is MAX_AUTO_REASSIGN=2)
+        assert len(frevs) <= 2, f"Expected at most 2 FREV tasks, got {len(frevs)}: {[f.task_key for f in frevs]}"

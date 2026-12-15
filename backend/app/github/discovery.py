@@ -80,6 +80,7 @@ def discover_repository_structure(repo_path: Path) -> Dict[str, Any]:
         "technical-design": [],
         "ui-reference": [],
         "code": [],
+        "general": [],
         "other": [],
     }
     all_files: list[dict[str, str]] = []  # {"path": relative, "category": ...}

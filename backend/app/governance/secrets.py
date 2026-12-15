@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -36,6 +37,55 @@ def _key_path() -> Path:
     return get_settings().secret_key_path
 
 
+def _read_key(path: Path) -> bytes:
+    raw = path.read_text(encoding="ascii").strip()
+    key = _unb64(raw)
+    if len(key) != _KEY_BYTES:
+        raise ValueError(f"secret key at {path} must be 32 bytes")
+    return key
+
+
+def _create_key_atomic(path: Path, key: bytes) -> bytes:
+    """Create a complete key file without allowing two processes to win."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_raw = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp = Path(tmp_raw)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(_b64(key).encode("ascii") + b"\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            return _read_key(path)
+        except OSError:
+            # Some filesystems do not support hard links. Fall back to an
+            # exclusive create, then read the winner if another process races.
+            try:
+                fd = os.open(
+                    str(path),
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                )
+            except FileExistsError:
+                return _read_key(path)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(_b64(key).encode("ascii") + b"\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return key
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
 def load_or_create_key() -> bytes:
     env_key = os.environ.get("ORCH_SECRET_KEY_B64")
     if env_key:
@@ -45,18 +95,9 @@ def load_or_create_key() -> bytes:
         return key
     path = _key_path()
     if path.exists():
-        key = _unb64(path.read_text(encoding="ascii").strip())
-        if len(key) != _KEY_BYTES:
-            raise ValueError(f"secret key at {path} must be 32 bytes")
-        return key
-    path.parent.mkdir(parents=True, exist_ok=True)
+        return _read_key(path)
     key = os.urandom(_KEY_BYTES)
-    path.write_text(_b64(key) + "\n", encoding="ascii")
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
-    return key
+    return _create_key_atomic(path, key)
 
 
 def key_fingerprint() -> str:
