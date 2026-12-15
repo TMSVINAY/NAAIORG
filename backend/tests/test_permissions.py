@@ -80,6 +80,44 @@ def test_shell_allowlist_and_denylist():
     assert check_shell("product-manager", "ls").allowed is False
 
 
+def test_shell_safe_read_test_git_and_redirect_are_allowed():
+    # Safe read-only + git inspection.
+    assert check_shell("backend-developer", "git status --short").allowed is True
+    assert check_shell("backend-developer", "ls -la").allowed is True
+    # Approved test command with stderr redirect and pipe to tee.
+    assert check_shell("backend-developer", "python -m pytest -q 2>&1 | tee results.log").allowed is True
+    assert check_shell("qa-engineer", "pytest -q | tee test-output.log").allowed is True
+
+
+def test_shell_restricted_and_dangerous_are_denied():
+    # Redirect outside the workspace.
+    assert check_shell("backend-developer", "git diff > C:/Windows/x.txt").allowed is False
+    assert check_shell("backend-developer", "git diff > ../escape.txt").allowed is False
+    # Arbitrary deletion and privilege escalation.
+    assert check_shell("backend-developer", "rm -rf node_modules").allowed is False
+    assert check_shell("backend-developer", "sudo ls").allowed is False
+    # Dangerous unparsable constructs stay denied (never turned into allow).
+    for cmd in ("echo $(whoami)", "echo `whoami`", "sleep 1 &"):
+        assert check_shell("backend-developer", cmd).allowed is False
+        assert check_shell("backend-developer", cmd).rule == "unparsable"
+    # Unsupported but harmless command is safely denied by the allowlist.
+    denied = check_shell("backend-developer", "frobnicate --fast")
+    assert denied.allowed is False and denied.rule == "shell-allowlist"
+
+
+def test_real_v251_shell_payload_is_reassembled_and_checked():
+    from app.orchestrator.permissions import parse_permission_request
+
+    payload = {
+        "id": "per_test", "sessionID": "ses_test", "action": "shell",
+        "resources": ["python -m pytest -q 2>&1", "tee capture_test.log"],
+    }
+    action, resource, request_id = parse_permission_request(payload)
+    assert action == "shell" and request_id == "per_test"
+    assert resource == "python -m pytest -q 2>&1 | tee capture_test.log"
+    assert check_shell("backend-developer", resource).allowed is True
+
+
 def test_unknown_action_and_retired_agent_deny():
     assert check_action("backend-developer", "approve_payment", "x").allowed is False
     assert check_action("backend-developer", "webfetch", "http://example.com").allowed is False
