@@ -2,6 +2,13 @@
 
 **Last verified:** 2026-12-16
 
+## Update: production improvements
+
+- CI workflow added at `.github/workflows/ci.yml`.
+- Route-matrix, restart-safety, evidence, operations-security tests added.
+- Playwright critical journeys and accessibility checks added.
+- Audit anchoring, secret rotation, backup restore drill, budgets, evidence gate, observability and request IDs added.
+
 ## Current baseline
 
 - Backend: 281 collected, 280 passed, 1 skipped, 0 failed.

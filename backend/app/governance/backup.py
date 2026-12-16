@@ -6,6 +6,8 @@ import hashlib
 import json
 import secrets
 import sqlite3
+import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -226,3 +228,63 @@ def restore_backup(
         "restart_required": live,
         "emergency_stop_reapplied": live,
     }
+
+
+def run_restore_drill(db: Session, run: BackupRun) -> dict:
+    """Restore one backup into a disposable file and verify the result.
+
+    Never touches the live database and never requires emergency stop. This is
+    the repeatable restore drill used before relying on a backup.
+    """
+    started = time.perf_counter()
+    check = verify_backup(run)
+    if not check["ok"]:
+        return {"ok": False, "backup_id": run.id, "reason": check["reason"],
+                "duration_ms": round((time.perf_counter() - started) * 1000, 2)}
+    with tempfile.TemporaryDirectory(prefix="orch-restore-drill-") as tmp:
+        target = Path(tmp) / "restored.db"
+        _copy_sqlite(Path(run.path), target)
+        conn = sqlite3.connect(f"file:{target.as_posix()}?mode=ro", uri=True, timeout=30)
+        try:
+            integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+            tables = {
+                row[0] for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            counts = {}
+            for table in ("users", "projects", "tasks", "audit_log"):
+                if table in tables:
+                    counts[table] = int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+        finally:
+            conn.close()
+        missing = sorted(REQUIRED_TABLES - tables)
+        ok = integrity == "ok" and not missing
+        return {
+            "ok": ok,
+            "backup_id": run.id,
+            "reason": None if ok else ("integrity_check_failed" if integrity != "ok" else "missing_tables"),
+            "integrity_check": integrity,
+            "missing_tables": missing,
+            "row_counts": counts,
+            "live_database_touched": False,
+            "duration_ms": round((time.perf_counter() - started) * 1000, 2),
+        }
+
+
+def run_scheduled_backup_if_due(
+    db: Session, *, interval_s: int, now: Optional[int] = None, actor: str = "scheduler"
+) -> Optional[BackupRun]:
+    """Create one backup when the configured interval has elapsed."""
+    if interval_s <= 0:
+        return None
+    now_value = now if now is not None else now_ms()
+    latest = (
+        db.query(BackupRun)
+        .filter(BackupRun.created_by == actor)
+        .order_by(BackupRun.created_at.desc())
+        .first()
+    )
+    if latest is not None and now_value - latest.created_at < interval_s * 1000:
+        return None
+    return create_backup(db, actor=actor, label="scheduled backup")

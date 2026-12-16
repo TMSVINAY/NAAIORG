@@ -26,6 +26,7 @@ from .service import (
     issue_agent_token,
     normalize_email,
     revoke_agent_token,
+    revoke_active_sessions,
     revoke_all_sessions,
     revoke_session,
     set_password,
@@ -84,6 +85,11 @@ class LoginRequest(BaseModel):
 class ChangePasswordRequest(BaseModel):
     old_password: str
     new_password: str
+
+
+class RevokeSessionsRequest(BaseModel):
+    email: Optional[str] = None
+    include_current: bool = False
 
 
 class UserCreateRequest(BaseModel):
@@ -204,6 +210,28 @@ def me(request: Request) -> dict:
         **principal.public(),
         "can": {"mutate": principal.is_ceo, "read_governance": principal.is_ceo or principal.is_auditor},
     }
+
+
+@router.post("/sessions/revoke-all")
+def revoke_sessions(payload: RevokeSessionsRequest, request: Request, db: Session = Depends(get_db)):
+    """CEO global session revocation. Keeps the current session unless asked."""
+    principal = require_ceo(request)
+    revoked = revoke_active_sessions(
+        db,
+        email=payload.email,
+        except_id=None if payload.include_current else principal.session_id,
+    )
+    audit(
+        db,
+        "auth.sessions_revoked",
+        actor_type="human",
+        actor_id=principal.email or principal.id,
+        entity_type="user" if payload.email else "system",
+        entity_id=payload.email or "all",
+        after={"sessions_revoked": revoked, "include_current": payload.include_current},
+        commit=True,
+    )
+    return {"ok": True, "sessions_revoked": revoked}
 
 
 @router.post("/change-password")

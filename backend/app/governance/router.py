@@ -8,7 +8,14 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from ..audit.service import audit, audit_count, verify_audit_chain
+from ..audit.service import (
+    audit,
+    audit_count,
+    export_audit_anchor,
+    read_audit_anchor,
+    verify_audit_anchor,
+    verify_audit_chain,
+)
 from ..db import get_db
 from ..models import AuditLog, Setting, now_ms
 from ..auth.deps import Principal, require_ceo, require_ceo_or_auditor
@@ -17,6 +24,7 @@ from .backup import (
     get_backup,
     list_backups,
     restore_backup,
+    run_restore_drill,
     verify_backup,
 )
 from .secrets import (
@@ -24,10 +32,12 @@ from .secrets import (
     get_secret,
     key_fingerprint,
     list_secrets,
+    rotate_key,
     secret_metadata,
     set_secret,
 )
 from .state import get_emergency_state, set_emergency_stop
+from .budgets import evaluate_budgets, get_budgets, set_budgets
 
 router = APIRouter(prefix="/api/governance", tags=["governance"])
 
@@ -138,6 +148,32 @@ class EmergencyStopRequest(BaseModel):
     reason: str = ""
 
 
+class BudgetSettingsPatch(BaseModel):
+    value: dict
+
+
+@router.get("/budgets")
+def read_budgets(request: Request, db: Session = Depends(get_db)):
+    require_ceo_or_auditor(request)
+    return get_budgets(db)
+
+
+@router.put("/budgets")
+def write_budgets(payload: BudgetSettingsPatch, request: Request, db: Session = Depends(get_db)):
+    principal = require_ceo(request)
+    before = get_budgets(db)
+    try:
+        value = set_budgets(db, payload.value, updated_by=principal.email or principal.id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    actor_type, actor_id = _actor(principal)
+    audit(
+        db, "governance.budgets_updated", actor_type=actor_type, actor_id=actor_id,
+        entity_type="budget", entity_id="budgets", before=before, after=value, commit=True,
+    )
+    return value
+
+
 @router.post("/emergency-stop")
 def emergency_stop(
     payload: EmergencyStopRequest,
@@ -191,7 +227,40 @@ def read_audit(
 @router.get("/audit/verify")
 def verify(request: Request, db: Session = Depends(get_db)):
     require_ceo_or_auditor(request)
-    return verify_audit_chain(db)
+    result = verify_audit_chain(db)
+    result["anchor"] = verify_audit_anchor(db)
+    return result
+
+
+@router.get("/audit/anchor")
+def audit_anchor_status(request: Request, db: Session = Depends(get_db)):
+    require_ceo_or_auditor(request)
+    anchor = read_audit_anchor()
+    return {
+        "present": anchor is not None,
+        "anchor": {k: v for k, v in anchor.items() if k != "signature"} if anchor else None,
+        "verification": verify_audit_anchor(db),
+    }
+
+
+@router.post("/audit/anchor")
+def create_audit_anchor(request: Request, db: Session = Depends(get_db)):
+    principal = require_ceo(request)
+    actor_type, actor_id = _actor(principal)
+    audit(
+        db,
+        "governance.audit_anchor_exported",
+        actor_type=actor_type,
+        actor_id=actor_id,
+        entity_type="audit",
+        entity_id="head",
+        commit=True,
+    )
+    try:
+        anchor = export_audit_anchor(db, exported_by=actor_id)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    return anchor
 
 
 class SecretRequest(BaseModel):
@@ -231,6 +300,29 @@ def write_secret(payload: SecretRequest, request: Request, db: Session = Depends
         commit=True,
     )
     return secret_metadata(row)
+
+
+@router.post("/secrets/rotate-key")
+def rotate_secret_key(request: Request, db: Session = Depends(get_db)):
+    principal = require_ceo(request)
+    try:
+        result = rotate_key(db, actor=principal.email or principal.id)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    except Exception as e:  # noqa: BLE001 - never expose ciphertext/key contents
+        raise HTTPException(status_code=500, detail="secret key rotation failed") from e
+    actor_type, actor_id = _actor(principal)
+    audit(
+        db,
+        "governance.secret_key_rotated",
+        actor_type=actor_type,
+        actor_id=actor_id,
+        entity_type="secret_key",
+        entity_id=result["key_fingerprint"],
+        after={k: v for k, v in result.items() if k != "rotated_by"},
+        commit=True,
+    )
+    return result
 
 
 @router.post("/secrets/{name}/reveal")
@@ -337,6 +429,27 @@ def check_backup(backup_id: str, request: Request, db: Session = Depends(get_db)
 
 class RestoreRequest(BaseModel):
     confirm: str
+
+
+@router.post("/backups/{backup_id}/drill")
+def backup_restore_drill(backup_id: str, request: Request, db: Session = Depends(get_db)):
+    principal = require_ceo(request)
+    row = get_backup(db, backup_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="backup not found")
+    result = run_restore_drill(db, row)
+    actor_type, actor_id = _actor(principal)
+    audit(
+        db,
+        "governance.backup_restore_drill",
+        actor_type=actor_type,
+        actor_id=actor_id,
+        entity_type="backup",
+        entity_id=row.id,
+        after={"ok": result["ok"], "duration_ms": result.get("duration_ms")},
+        commit=True,
+    )
+    return result
 
 
 @router.post("/backups/{backup_id}/restore")

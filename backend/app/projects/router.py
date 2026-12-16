@@ -388,6 +388,19 @@ def _task_json(db: Session, t: Task) -> dict[str, Any]:
     }
 
 
+@router.get("/{project_id}/budget-status")
+def project_budget_status(project_id: str, phase: Optional[str] = None,
+                          agent_key: Optional[str] = None, task_id: Optional[str] = None,
+                          db: Session = Depends(get_db)):
+    project = db.query(Project).filter_by(id=project_id).first()
+    if not project:
+        raise HTTPException(404, "project not found")
+    from ..governance.budgets import evaluate_budgets
+
+    return evaluate_budgets(db, project_id=project_id, phase=phase,
+                            agent_key=agent_key, task_id=task_id)
+
+
 @router.get("/{project_id}/deliverables")
 def project_deliverables(project_id: str, db: Session = Depends(get_db)):
     project = db.query(Project).filter_by(id=project_id).first()
@@ -536,6 +549,53 @@ def _phase_is_active(db: Session, project_id: str) -> bool:
     return started is not None and (completed is None or started.created_at > completed.created_at)
 
 
+class EvidenceRequest(BaseModel):
+    phase_number: Optional[int] = None
+    payload: dict[str, Any]
+
+
+@router.get("/{project_id}/evidence")
+def project_evidence(project_id: str, db: Session = Depends(get_db)):
+    project = db.query(Project).filter_by(id=project_id).first()
+    if not project:
+        raise HTTPException(404, "project not found")
+    from ..evidence import evidence_public
+    from ..models import CompletionEvidence
+
+    rows = (db.query(CompletionEvidence)
+            .filter_by(project_id=project_id)
+            .order_by(CompletionEvidence.created_at.desc()).all())
+    return [evidence_public(row) for row in rows]
+
+
+@router.post("/{project_id}/evidence", status_code=201)
+def add_project_evidence(project_id: str, payload: EvidenceRequest, request: Request,
+                         db: Session = Depends(get_db)):
+    project = db.query(Project).filter_by(id=project_id).first()
+    if not project:
+        raise HTTPException(404, "project not found")
+    phase_key = None
+    if payload.phase_number is not None:
+        if payload.phase_number < 1 or payload.phase_number > len(STAGES):
+            raise HTTPException(400, f"phase_number must be 1..{len(STAGES)}")
+        phase_key = STAGES[payload.phase_number - 1].key
+    from ..evidence import evidence_public, record_evidence
+
+    principal = getattr(request.state, "principal", None)
+    row = record_evidence(
+        db, project_id=project.id, phase_number=payload.phase_number,
+        phase_key=phase_key, payload=payload.payload,
+        created_by=(principal.email or principal.id) if principal else "system",
+    )
+    audit(db, "project.evidence_recorded", entity_type="project", entity_id=project.id,
+          actor_type="human" if (principal and principal.is_ceo) else "system",
+          actor_id=(principal.email or principal.id) if principal else None,
+          before=None, after={"evidence_id": row.id, "phase_number": row.phase_number,
+                              "valid": bool(row.valid),
+                              "validation_errors": row.validation_errors or []}, commit=True)
+    return evidence_public(row)
+
+
 @router.post("/{project_id}/phases/{phase_number}/start")
 def start_phase(project_id: str, phase_number: int, db: Session = Depends(get_db)):
     """Manually start a major phase. User must call this explicitly.
@@ -649,6 +709,10 @@ def complete_phase(project_id: str, phase_number: int, db: Session = Depends(get
     if not _phase_is_active(db, project.id):
         raise HTTPException(409, "no manually started phase is active for this project")
 
+    from ..evidence import has_valid_evidence
+
+    if not has_valid_evidence(db, project.id, phase_number):
+        raise HTTPException(409, "phase cannot complete: valid completion evidence is required")
     tasks = stage_tasks(db, project.id, stage.key)
     if not tasks:
         raise HTTPException(400, f"phase {phase_number} has no tasks")

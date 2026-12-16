@@ -122,6 +122,26 @@ def test_real_v251_shell_payload_is_reassembled_and_checked():
     assert denied.allowed is False and denied.rule == "shell-allowlist"
 
 
+def test_arbitrary_code_execution_forms_stay_denied():
+    denied_commands = (
+        "python -c 'print(1)'",
+        "python3 -c 'print(1)'",
+        "node -e 'console.log(1)'",
+        "npm test",
+        "npm run build",
+        "npx vite --version",
+        "sudo ls",
+        "frobnicate --fast",
+        "git push origin main",
+    )
+    for command in denied_commands:
+        decision = check_shell("backend-developer", command)
+        assert decision.allowed is False, command
+    # QA may run the exact pytest command prefix, but not node/npm/npx.
+    for command in ("node -e '1'", "npm test", "npx jest", "python -c '1'"):
+        assert check_shell("qa-engineer", command).allowed is False, command
+
+
 def test_unknown_action_and_retired_agent_deny():
     assert check_action("backend-developer", "approve_payment", "x").allowed is False
     assert check_action("backend-developer", "webfetch", "http://example.com").allowed is False

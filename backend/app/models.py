@@ -760,6 +760,27 @@ class RequirementCoverage(Base, TimestampMixin):
 # ---------------------------------------------------------------------------
 
 
+class CompletionEvidence(Base):
+    """Versioned machine-readable completion evidence for a phase/project."""
+
+    __tablename__ = "completion_evidence"
+    __table_args__ = (
+        Index("ix_completion_evidence_project", "project_id", "phase_number"),
+    )
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("evd"))
+    project_id: Mapped[str] = mapped_column(
+        String(40), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    phase_number: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    phase_key: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    valid: Mapped[bool] = mapped_column(Boolean, default=False)
+    validation_errors: Mapped[list] = mapped_column(JSON, default=list)
+    created_by: Mapped[str] = mapped_column(String(120), default="system")
+    created_at: Mapped[int] = mapped_column(Integer, default=now_ms)
+
+
 class ActivityEvent(Base):
     __tablename__ = "activity_events"
     __table_args__ = (

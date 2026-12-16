@@ -191,6 +191,8 @@ function Header({ onOpenPalette, onOpenNotifications, user, onLogout, onToggleSi
 }) {
   const { setTheme } = useTheme();
   const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+  const accountInitials = (user?.display_name || user?.email || "User")
+    .split(" ").map((p: string) => p[0]).slice(0, 2).join("").toUpperCase();
 
   return (
     <header className="sticky top-0 z-40 flex h-14 shrink-0 items-center gap-3 border-b border-line bg-paper/90 px-4 backdrop-blur-md sm:px-6">
@@ -203,9 +205,9 @@ function Header({ onOpenPalette, onOpenNotifications, user, onLogout, onToggleSi
       <Breadcrumbs />
       <div className="flex-1" />
       <ProjectSwitcher />
-      <button onClick={onOpenPalette} aria-label="Search and jump"
+      <button onClick={onOpenPalette}
         className="hidden h-8 items-center gap-2 border border-line-strong bg-surface px-2.5 text-[11px] text-faint hover:border-ink hover:text-ink sm:flex">
-        <Search size={12} />
+        <Search size={12} aria-hidden="true" />
         <span>Search</span>
         <kbd className="ml-3 border border-line px-1 font-mono text-[9px]">⌘K</kbd>
       </button>
@@ -216,8 +218,8 @@ function Header({ onOpenPalette, onOpenNotifications, user, onLogout, onToggleSi
         </button>
       </Tooltip>
       <NotificationBell onOpen={onOpenNotifications} />
-      <DropdownMenuRoot align="end" ariaLabel="Account menu"
-        trigger={<button className="flex items-center gap-2 border border-transparent p-0.5 pl-1 hover:border-line" aria-label="Account menu">
+      <DropdownMenuRoot align="end" ariaLabel={`Account menu ${accountInitials}`}
+        trigger={<button className="flex items-center gap-2 border border-transparent p-0.5 pl-1 hover:border-line" aria-label={`Account menu ${accountInitials}`}>
           <Avatar name={user?.display_name || user?.email || "User"} size={28} index={1} />
         </button>}
         items={[

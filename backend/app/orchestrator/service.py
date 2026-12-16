@@ -942,6 +942,8 @@ def _recover_tasks() -> None:
                 if _top_recovery_in_flight(db, project.id, task.phase):
                     continue
                 tag = task.blocked_reason or ""
+                if "budget stop:" in tag:
+                    continue
                 match = re.search(r"\[auto-restart:(\d+)\]", tag)
                 count = int(match.group(1)) if match else 0
                 if count >= MAX_AUTO_RESTART:
@@ -1274,6 +1276,12 @@ def _completion_blockers(db: Session, project: Project) -> list[str]:
                     f"({len(covered_req_ids)}/{len(reqs)}, need {needed}): "
                     f"{', '.join(uncovered)}"
                 )
+    # Every phase needs valid machine-readable completion evidence.
+    from ..evidence import has_valid_evidence
+
+    for index, stage in enumerate(STAGES, start=1):
+        if not has_valid_evidence(db, project.id, index):
+            blockers.append(f"phase {index} ('{stage.key}') has no valid completion evidence")
     # Organisation-wide standard: no project completes without a verified
     # Docker Compose deployment package and a project access guide.
     from ..deployment.service import deployment_blockers
@@ -1539,6 +1547,36 @@ def _dispatch() -> None:
                     agent, stolen = _select_agent(task, by_id, by_key)
                     if agent is None:
                         continue
+                    from ..governance.budgets import evaluate_budgets
+
+                    try:
+                        budget = evaluate_budgets(
+                            db, project_id=project_id, phase=task.phase,
+                            agent_key=agent.agent_key, task_id=task.id,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - never stop dispatch for a bad setting
+                        log.warning("budget check failed: %s", exc)
+                        budget = {"status": "ok", "warnings": [], "breaches": []}
+                    if budget["status"] != "ok":
+                        log.warning(
+                            "budget_%s task=%s project=%s agent=%s phase=%s",
+                            budget["status"], task.id, project_id, agent.agent_key, task.phase,
+                        )
+                    if budget["status"] == "warning":
+                        emit(db, "budget.warning", f"{task.task_key}: budget warning",
+                             project_id=project_id, agent_id=agent.id, task_id=task.id,
+                             payload={"warnings": budget["warnings"]}, commit=True)
+                    if budget["status"] == "stop":
+                        task.status = "blocked"
+                        task.blocked_reason = "budget stop: " + ", ".join(
+                            f"{b['scope']}.{b['limit']} {b['current']}/{b['maximum']}"
+                            for b in budget["breaches"][:4]
+                        )
+                        db.commit()
+                        emit(db, "budget.stop", f"{task.task_key}: stopped by budget",
+                             project_id=project_id, agent_id=agent.id, task_id=task.id,
+                             payload={"breaches": budget["breaches"]}, commit=True)
+                        continue
                     task_ids.remove(task_id)
                     _scheduled_tasks.add(task_id)
                     _mark_started(agent.id)
@@ -1718,6 +1756,9 @@ async def _execute(task_id: str, project_id: str, agent_id: str) -> None:
         agent = db.query(Agent).filter_by(id=agent_id).first()
         if not task or not project or not agent:
             return
+        from ..observability import set_context
+
+        set_context(project_id=project.id, task_id=task.id, agent_id=agent.id)
         directory = project.workspace_path or "."
         agent_key = agent.agent_key
         from ..org.catalog import MODEL_BY_TASK_TYPE, MODEL_TIERS
@@ -1774,6 +1815,9 @@ async def _execute(task_id: str, project_id: str, agent_id: str) -> None:
             exe.branch_name = project.github_working_branch or project.github_default_branch
             exe.workspace_path = project.workspace_path
         exe_id = exe.id
+        from ..observability import set_context
+
+        set_context(execution_id=exe_id)
         # The ownership epoch this process claimed. Capture it once and never
         # reload it, so a later takeover shows up as a mismatch.
         owner_epoch = exe.ownership_epoch or 0
@@ -1806,6 +1850,9 @@ async def _execute(task_id: str, project_id: str, agent_id: str) -> None:
             agent=agent_key, model={"id": name, "providerID": provider},
         )
         session_id = session["id"]
+        from ..observability import set_context
+
+        set_context(session_id=session_id)
     except Exception as e:  # noqa: BLE001
         _fail_db(task_id, agent_id, f"could not create OpenCode session: {e}")
         return
@@ -2095,6 +2142,23 @@ def _complete(db: Session, task: Task, agent: Agent, exe: TaskExecution,
     agent.completed_task_count = (agent.completed_task_count or 0) + 1
     agent.last_action = f"completed {task.task_key}"
     agent.next_action = "awaiting next assignment"
+    exe_facts = db.query(TaskExecution).filter_by(id=exe.id).first()
+    log.info(
+        "execution_completed",
+        extra={
+            "project_id": task.project_id,
+            "task_id": task.id,
+            "execution_id": exe.id,
+            "session_id": session_id,
+            "agent_id": agent.id,
+            "model": exe_facts.model_used if exe_facts else None,
+            "tokens_in": exe_facts.tokens_in if exe_facts else None,
+            "tokens_out": exe_facts.tokens_out if exe_facts else None,
+            "duration_ms": exe_facts.latency_ms if exe_facts else None,
+            "cost_usd": exe_facts.cost_usd if exe_facts else None,
+            "retry": exe_facts.attempt if exe_facts else None,
+        },
+    )
 
     d = TaskDeliverable(
         id=new_id("dlv"), task_id=task.id, project_id=task.project_id,
@@ -2287,6 +2351,23 @@ def _fail(db: Session, task: Task, agent: Agent, exe: TaskExecution, reason: str
                     exe.id, task.id)
         db.rollback()
         return
+    log.warning(
+        "execution_failed",
+        extra={
+            "project_id": task.project_id,
+            "task_id": task.id,
+            "execution_id": exe.id,
+            "session_id": session_id,
+            "agent_id": agent.id,
+            "model": exe.model_used,
+            "tokens_in": exe.tokens_in,
+            "tokens_out": exe.tokens_out,
+            "duration_ms": exe.latency_ms,
+            "cost_usd": exe.cost_usd,
+            "retry": exe.attempt,
+            "error_type": kind,
+        },
+    )
     agent.last_action = f"failed {task.task_key}: {reason[:150]}"
     task.status = "failed"
     task.next_attempt_at = None

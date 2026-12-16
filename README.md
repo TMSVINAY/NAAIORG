@@ -43,6 +43,12 @@ cd backend
 .venv\Scripts\python.exe -m pytest
 ```
 
+Migration check:
+
+```powershell
+python scripts/verify_migrations.py
+```
+
 Frontend:
 
 ```powershell

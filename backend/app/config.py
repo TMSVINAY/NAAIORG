@@ -127,6 +127,18 @@ class Settings:
     backup_dir: Path = field(
         default_factory=lambda: REPO_ROOT / _env("ORCH_BACKUP_DIR", "data/backups")
     )
+    backup_interval_s: int = int(_env("ORCH_BACKUP_INTERVAL_S", "0"))
+    backup_retention_count: int = int(_env("ORCH_BACKUP_RETENTION_COUNT", "30"))
+    key_backup_dir: Path = field(
+        default_factory=lambda: REPO_ROOT / _env("ORCH_KEY_BACKUP_DIR", "data/key-backups")
+    )
+    audit_anchor_path: Path = field(
+        default_factory=lambda: REPO_ROOT / _env("ORCH_AUDIT_ANCHOR_PATH", "data/audit-head.json")
+    )
+    audit_signing_key_path: Path = field(
+        default_factory=lambda: REPO_ROOT / _env("ORCH_AUDIT_SIGNING_KEY_PATH", "data/audit-signing.key")
+    )
+    log_format: str = _env("ORCH_LOG_FORMAT", "json")
     bootstrap_password_file: Path = field(
         default_factory=lambda: REPO_ROOT
         / _env("ORCH_BOOTSTRAP_PASSWORD_FILE", "data/bootstrap-ceo-password.txt")

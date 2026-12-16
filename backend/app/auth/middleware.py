@@ -27,6 +27,7 @@ log = logging.getLogger("orchestrator.auth.middleware")
 PUBLIC_PATHS = {
     "/health",
     "/api/health",
+    "/api/health/details",
     "/api/meta",
     "/api/auth/login",
     "/api/auth/logout",

@@ -11,6 +11,7 @@ import base64
 import hashlib
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -18,7 +19,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
-from ..models import Secret, new_id, now_ms
+from ..models import GitCredential, Secret, new_id, now_ms
 
 _KEY_BYTES = 32
 _NONCE_BYTES = 12
@@ -104,22 +105,28 @@ def key_fingerprint() -> str:
     return hashlib.sha256(load_or_create_key()).hexdigest()[:16]
 
 
-def _encrypt(value: str) -> str:
-    key = load_or_create_key()
+def _encrypt_with_key(value: str, key: bytes) -> str:
     nonce = os.urandom(_NONCE_BYTES)
     ciphertext = AESGCM(key).encrypt(nonce, value.encode("utf-8"), b"orch-secret")
     return f"{_PREFIX}:{_b64(nonce)}:{_b64(ciphertext)}"
 
 
-def _decrypt(stored: str) -> str:
+def _decrypt_with_key(stored: str, key: bytes) -> str:
     prefix, nonce_b64, ciphertext_b64 = stored.split(":", 2)
     if prefix != _PREFIX:
         raise ValueError(f"unsupported secret format: {prefix}")
-    key = load_or_create_key()
     plaintext = AESGCM(key).decrypt(
         _unb64(nonce_b64), _unb64(ciphertext_b64), b"orch-secret"
     )
     return plaintext.decode("utf-8")
+
+
+def _encrypt(value: str) -> str:
+    return _encrypt_with_key(value, load_or_create_key())
+
+
+def _decrypt(stored: str) -> str:
+    return _decrypt_with_key(stored, load_or_create_key())
 
 
 def set_secret(
@@ -186,3 +193,101 @@ def delete_secret(db: Session, name: str) -> bool:
     db.delete(row)
     db.commit()
     return True
+
+
+def _fingerprint(key: bytes) -> str:
+    return hashlib.sha256(key).hexdigest()[:16]
+
+
+def _write_active_key(path: Path, key: bytes) -> None:
+    """Atomically replace the active key file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_raw = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp = Path(tmp_raw)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(_b64(key).encode("ascii") + b"\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def backup_current_key() -> Path:
+    """Copy the active key to the separate key-backup directory."""
+    old_key = load_or_create_key()
+    backup_dir = get_settings().key_backup_dir
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    target = backup_dir / f"secrets-{_fingerprint(old_key)}-{stamp}.key"
+    fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(_b64(old_key).encode("ascii") + b"\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    return target
+
+
+def rotation_blocked_reason() -> Optional[str]:
+    if os.environ.get("ORCH_SECRET_KEY_B64"):
+        return "cannot rotate while ORCH_SECRET_KEY_B64 is set; rotate the environment key and re-encrypt through a migration plan"
+    return None
+
+
+def rotate_key(db: Session, *, actor: str) -> dict:
+    """Generate a new data key and re-encrypt every stored secret.
+
+    Covers both governance secrets and Git credentials. The old key is copied
+    to the separate key-backup directory before the active key is replaced. A
+    failure restores the old active key so no ciphertext is left unreadable.
+    """
+    blocked = rotation_blocked_reason()
+    if blocked:
+        raise ValueError(blocked)
+    old_key = load_or_create_key()
+    secrets = db.query(Secret).all()
+    credentials = db.query(GitCredential).all()
+    # Decrypt everything first: corruption is detected before the key moves.
+    plaintext_secrets = [(row, _decrypt_with_key(row.ciphertext, old_key)) for row in secrets]
+    plaintext_credentials: list[tuple[GitCredential, Optional[str], Optional[str]]] = []
+    for row in credentials:
+        token = _decrypt_with_key(row.token_ciphertext, old_key) if row.token_ciphertext else None
+        ssh_key = _decrypt_with_key(row.ssh_key_ciphertext, old_key) if row.ssh_key_ciphertext else None
+        plaintext_credentials.append((row, token, ssh_key))
+    key_path = _key_path()
+    backup_path = backup_current_key()
+    new_key = os.urandom(_KEY_BYTES)
+    _write_active_key(key_path, new_key)
+    try:
+        now = now_ms()
+        max_version = 1
+        for row, value in plaintext_secrets:
+            row.ciphertext = _encrypt_with_key(value, new_key)
+            row.key_version = int(row.key_version or 1) + 1
+            row.last_rotated_at = now
+            max_version = max(max_version, row.key_version)
+        for row, token, ssh_key in plaintext_credentials:
+            row.token_ciphertext = _encrypt_with_key(token, new_key) if token is not None else None
+            row.ssh_key_ciphertext = _encrypt_with_key(ssh_key, new_key) if ssh_key is not None else None
+        db.commit()
+    except Exception:
+        db.rollback()
+        _write_active_key(key_path, old_key)
+        raise
+    return {
+        "rotated_secrets": len(plaintext_secrets),
+        "rotated_git_credentials": len(plaintext_credentials),
+        "key_version": max_version,
+        "previous_key_fingerprint": _fingerprint(old_key),
+        "key_fingerprint": _fingerprint(new_key),
+        "key_backup_path": str(backup_path),
+        "rotated_by": actor,
+    }

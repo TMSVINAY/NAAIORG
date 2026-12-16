@@ -111,7 +111,7 @@ def main() -> int:
     con = sqlite3.connect(db_path)
     try:
         revision = con.execute("select version_num from alembic_version").fetchone()[0]
-        assert revision == "g1a2b3c4d5e6", revision
+        assert revision == "h2b3c4d5e6f7", revision
         states = dict(con.execute("select id, state from task_executions").fetchall())
         assert states == {
             "exe_run": "running",
@@ -130,6 +130,7 @@ def main() -> int:
         tables = {r[0] for r in con.execute(
             "select name from sqlite_master where type='table'").fetchall()}
         assert "task_checkpoints" in tables, sorted(tables)
+        assert "completion_evidence" in tables, sorted(tables)
         execution_columns = {r[1] for r in con.execute(
             "pragma table_info(task_executions)").fetchall()}
         assert {"checkpoint_id", "checkpoint_state"} <= execution_columns, \
@@ -151,6 +152,7 @@ def main() -> int:
         assert "task_state_transitions" not in tables
         assert "orchestrator_leases" not in tables
         assert "task_checkpoints" not in tables
+        assert "completion_evidence" not in tables
         cols = {r[1] for r in con.execute("pragma table_info(task_executions)").fetchall()}
         assert "state" not in cols and "ownership_epoch" not in cols, sorted(cols)
         assert "checkpoint_id" not in cols and "checkpoint_state" not in cols, sorted(cols)

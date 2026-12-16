@@ -205,6 +205,28 @@ def revoke_all_sessions(db: Session, user_id: str, *, except_id: str | None = No
     return count
 
 
+def revoke_active_sessions(
+    db: Session, *, email: Optional[str] = None, except_id: Optional[str] = None
+) -> int:
+    """Revoke active sessions for one user or for every user."""
+    query = db.query(AuthSession).filter(AuthSession.revoked_at.is_(None))
+    if email is not None:
+        user = get_user_by_email(db, email)
+        if user is None:
+            return 0
+        query = query.filter(AuthSession.user_id == user.id)
+    if except_id:
+        query = query.filter(AuthSession.id != except_id)
+    now = now_ms()
+    count = 0
+    for row in query.all():
+        row.revoked_at = now
+        count += 1
+    if count:
+        db.commit()
+    return count
+
+
 def get_agent_by_key(db: Session, agent_key: str) -> Optional[Agent]:
     return db.query(Agent).filter_by(agent_key=agent_key).first()
 
