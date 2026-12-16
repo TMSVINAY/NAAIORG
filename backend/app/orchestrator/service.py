@@ -8,6 +8,7 @@ import os
 import random
 import re
 import time
+from pathlib import Path
 from typing import Any, Optional
 
 from sqlalchemy.orm import Session
@@ -594,6 +595,59 @@ def _has_pending_review(db: Session, project_id: str, task_key: str) -> bool:
                for r in _failure_reviews(db, project_id, task_key))
 
 
+def _is_nonblocking_question(question: AgentQuestion) -> bool:
+    text = (question.question or "").strip().lower()
+    return (
+        text.startswith("none blocking")
+        or text in {"none", "none.", "no blocking question", "no blocking issues"}
+    )
+
+
+def _missing_deliverables_resolved(project: Project, blocked_reason: str) -> bool:
+    """Return true when every path named by a missing-deliverable block exists."""
+    marker = "missing deliverables:"
+    lower = (blocked_reason or "").lower()
+    if marker not in lower:
+        return False
+    detail = (blocked_reason or "").split(marker, 1)[1]
+    candidates: list[str] = []
+    pieces: list[str] = []
+    start = 0
+    depth = 0
+    for index, char in enumerate(detail):
+        if char == "(":
+            depth += 1
+        elif char == ")" and depth:
+            depth -= 1
+        elif char in ",;" and depth == 0:
+            pieces.append(detail[start:index])
+            start = index + 1
+    pieces.append(detail[start:])
+    for piece in pieces:
+        candidate = piece.strip().split(" ", 1)[0].strip("`'\"")
+        candidate = candidate.split("(", 1)[0].strip()
+        if candidate:
+            candidates.append(candidate)
+    if not candidates:
+        return False
+    workspace = Path(project.workspace_path) if project.workspace_path else None
+    if workspace is None:
+        return False
+    root = workspace.resolve()
+    for candidate in candidates:
+        rel = candidate.replace("\\", "/").strip("/")
+        if not rel or ".." in Path(rel).parts:
+            return False
+        try:
+            target = (root / rel).resolve()
+            target.relative_to(root)
+        except (OSError, ValueError):
+            return False
+        if not target.is_file():
+            return False
+    return True
+
+
 def _review_agent_id(db: Session, task: Task,
                      exclude_id: Optional[str] = None) -> Optional[str]:
     """Pick an existing agent to review why ``task`` failed."""
@@ -937,12 +991,46 @@ def _recover_tasks() -> None:
                     continue
                 if project.status in ("completed", "cancelled"):
                     continue
-                if db.query(AgentQuestion).filter_by(task_id=task.id, status="open").first():
+                open_questions = (
+                    db.query(AgentQuestion)
+                    .filter_by(task_id=task.id, status="open")
+                    .all()
+                )
+                reviews = _failure_reviews(db, project.id, task.task_key)
+                completed_review_fixed_files = (
+                    any(r.status == "completed" for r in reviews)
+                    and _missing_deliverables_resolved(project, task.blocked_reason or "")
+                )
+                if completed_review_fixed_files:
+                    for question in open_questions:
+                        if _is_nonblocking_question(question):
+                            question.status = "answered"
+                            question.answer = "Resolved by completed failure review; no blocking clarification remains."
+                            question.answered_by = "orchestrator-recovery"
+                            question.answered_at = now_ms()
+                    open_questions = [
+                        question for question in open_questions
+                        if question.status == "open"
+                    ]
+                if open_questions:
                     continue
                 if _top_recovery_in_flight(db, project.id, task.phase):
                     continue
                 tag = task.blocked_reason or ""
                 if "budget stop:" in tag:
+                    continue
+                if completed_review_fixed_files:
+                    task.status = "backlog"
+                    task.blocked_reason = None
+                    task.attempt_count = 0
+                    task.next_attempt_at = None
+                    task.ready_at = now_ms()
+                    changed = True
+                    emit(
+                        db, "task.restarted",
+                        f"{task.task_key}: completed failure review fixed missing deliverables",
+                        project_id=task.project_id, task_id=task.id, commit=False,
+                    )
                     continue
                 match = re.search(r"\[auto-restart:(\d+)\]", tag)
                 count = int(match.group(1)) if match else 0

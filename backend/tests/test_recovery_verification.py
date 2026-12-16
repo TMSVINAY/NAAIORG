@@ -11,7 +11,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app import models  # noqa: F401
 from app.db import Base
-from app.models import Agent, Project, Task, new_id, now_ms
+from app.models import Agent, AgentQuestion, Project, Task, new_id, now_ms
 from app.orchestrator import service
 from app.orchestrator.service import (
     _classify_error,
@@ -222,6 +222,146 @@ class TestFREVReviewLifecycle:
             assert len(reviews) >= 1
 
             # Third review should not be created since MAX_AUTO_REASSIGN=2
+
+
+class TestBlockedTaskRecovery:
+    def test_completed_review_requeues_blocked_task_after_missing_files_exist(self, iso, tmp_path):
+        setup_test(iso)
+        workspace = tmp_path / "project"
+        (workspace / "requirements").mkdir(parents=True)
+        (workspace / "shared").mkdir(parents=True)
+        (workspace / "requirements" / "srs.md").write_text("# SRS\n", encoding="utf-8")
+        (workspace / "shared" / "decisions.md").write_text("# Decisions\n", encoding="utf-8")
+        (workspace / "shared" / "status.md").write_text("# Status\n", encoding="utf-8")
+
+        with iso() as db:
+            project = Project(
+                id=new_id("prj"),
+                name="Recovered",
+                slug="recovered",
+                status="analysis",
+                workspace_path=str(workspace),
+            )
+            db.add(project)
+            agent = Agent(
+                id=new_id("agt"),
+                agent_key="chief-ai-officer",
+                name="CEO-AI",
+                status="idle",
+            )
+            db.add(agent)
+            original = Task(
+                id=new_id("tsk"),
+                project_id=project.id,
+                task_key="ANL-3",
+                title="Consolidate final SRS",
+                type="requirement",
+                phase="analysis",
+                status="blocked",
+                attempt_count=1,
+                blocked_reason=(
+                    "missing deliverables: requirements/srs.md (v1.0.0 to v1.1.0), "
+                    "shared/decisions.md (append D-10/D-11), "
+                    "shared/status.md (one-line ANL-3 update)"
+                ),
+            )
+            db.add(original)
+            review = Task(
+                id=new_id("rev"),
+                project_id=project.id,
+                task_key=f"{REVIEW_PREFIX}ANL-3-1",
+                title="Review failure of ANL-3",
+                type="review",
+                phase="analysis",
+                status="completed",
+                attempt_count=1,
+            )
+            db.add(review)
+            db.add(
+                AgentQuestion(
+                    id=new_id("qst"),
+                    project_id=project.id,
+                    agent_id=agent.id,
+                    task_id=original.id,
+                    question="none blocking this deliverable",
+                    context="ANL-3",
+                    status="open",
+                )
+            )
+            db.commit()
+
+        _recover_tasks()
+
+        with iso() as db:
+            restored = db.query(Task).filter_by(task_key="ANL-3").first()
+            assert restored.status == "backlog"
+            assert restored.blocked_reason is None
+            assert restored.attempt_count == 0
+            assert db.query(AgentQuestion).filter_by(task_id=restored.id, status="open").count() == 0
+
+    def test_real_open_question_keeps_blocked_task_blocked(self, iso, tmp_path):
+        setup_test(iso)
+        workspace = tmp_path / "project"
+        (workspace / "requirements").mkdir(parents=True)
+        (workspace / "requirements" / "srs.md").write_text("# SRS\n", encoding="utf-8")
+
+        with iso() as db:
+            project = Project(
+                id=new_id("prj"),
+                name="Blocked",
+                slug="blocked",
+                status="analysis",
+                workspace_path=str(workspace),
+            )
+            db.add(project)
+            agent = Agent(
+                id=new_id("agt"),
+                agent_key="chief-ai-officer",
+                name="CEO-AI",
+                status="idle",
+            )
+            db.add(agent)
+            original = Task(
+                id=new_id("tsk"),
+                project_id=project.id,
+                task_key="ANL-9",
+                title="Protected decision",
+                type="requirement",
+                phase="analysis",
+                status="blocked",
+                attempt_count=1,
+                blocked_reason="missing deliverables: requirements/srs.md",
+            )
+            db.add(original)
+            review = Task(
+                id=new_id("rev"),
+                project_id=project.id,
+                task_key=f"{REVIEW_PREFIX}ANL-9-1",
+                title="Review failure of ANL-9",
+                type="review",
+                phase="analysis",
+                status="completed",
+                attempt_count=1,
+            )
+            db.add(review)
+            db.add(
+                AgentQuestion(
+                    id=new_id("qst"),
+                    project_id=project.id,
+                    agent_id=agent.id,
+                    task_id=original.id,
+                    question="Which protected scope option should be used?",
+                    context="ANL-9",
+                    status="open",
+                )
+            )
+            db.commit()
+
+        _recover_tasks()
+
+        with iso() as db:
+            restored = db.query(Task).filter_by(task_key="ANL-9").first()
+            assert restored.status == "blocked"
 
 
 class TestRecoveryBoundedAttempts:
