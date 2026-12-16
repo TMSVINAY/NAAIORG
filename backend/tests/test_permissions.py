@@ -69,7 +69,8 @@ def test_path_escape_denied():
 
 
 def test_shell_allowlist_and_denylist():
-    assert check_shell("frontend-developer", "npm test").allowed is True
+    denied_npm = check_shell("frontend-developer", "npm test")
+    assert denied_npm.allowed is False and denied_npm.rule == "shell-allowlist"
     assert check_shell("frontend-developer", "git status").allowed is True
     assert check_shell("frontend-developer", "git push origin main").allowed is False
     assert check_shell("frontend-developer", "rm -rf node_modules").allowed is False
@@ -80,12 +81,14 @@ def test_shell_allowlist_and_denylist():
     assert check_shell("product-manager", "ls").allowed is False
 
 
-def test_shell_safe_read_test_git_and_redirect_are_allowed():
+def test_shell_safe_read_allowed_and_test_commands_checked():
     # Safe read-only + git inspection.
     assert check_shell("backend-developer", "git status --short").allowed is True
     assert check_shell("backend-developer", "ls -la").allowed is True
-    # Approved test command with stderr redirect and pipe to tee.
-    assert check_shell("backend-developer", "python -m pytest -q 2>&1 | tee results.log").allowed is True
+    # python -m pytest is not in the dev allowlist and stays denied.
+    denied_python = check_shell("backend-developer", "python -m pytest -q 2>&1 | tee results.log")
+    assert denied_python.allowed is False and denied_python.rule == "shell-allowlist"
+    # QA has the test profile, which allows pytest and tee only.
     assert check_shell("qa-engineer", "pytest -q | tee test-output.log").allowed is True
 
 
@@ -115,7 +118,8 @@ def test_real_v251_shell_payload_is_reassembled_and_checked():
     action, resource, request_id = parse_permission_request(payload)
     assert action == "shell" and request_id == "per_test"
     assert resource == "python -m pytest -q 2>&1 | tee capture_test.log"
-    assert check_shell("backend-developer", resource).allowed is True
+    denied = check_shell("backend-developer", resource)
+    assert denied.allowed is False and denied.rule == "shell-allowlist"
 
 
 def test_unknown_action_and_retired_agent_deny():
