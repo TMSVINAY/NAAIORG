@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..config import DEFAULT_MODEL_TIERS, get_settings
+from ..config import DEFAULT_MODEL_TIERS
 
 
 def _configured_fallback() -> list[dict[str, Any]]:
@@ -73,7 +73,3 @@ async def available_models(timeout: float = 15.0) -> dict[str, Any]:
         }
     return {"models": _configured_fallback(), "error": None, "source": "configured-fallback"}
 
-
-def settings_info() -> dict[str, Any]:
-    s = get_settings()
-    return {"oc_service_url": s.oc_service_url, "configured": bool(s.oc_service_config)}

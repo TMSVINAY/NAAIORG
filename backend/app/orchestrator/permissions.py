@@ -62,13 +62,6 @@ def grants_for_task(task: Task) -> list[str]:
     return list(task.write_grants or [])
 
 
-def confinement_stage(task: Task) -> Optional[str]:
-    key = (task.task_key or "").upper()
-    if key.startswith("TOP-REC-") or key.startswith("FREV-"):
-        return task.phase
-    return None
-
-
 # ---------------------------------------------------------------------------
 # File claims
 # ---------------------------------------------------------------------------

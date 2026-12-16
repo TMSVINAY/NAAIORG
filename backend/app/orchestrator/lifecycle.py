@@ -96,10 +96,6 @@ class IllegalTransition(Exception):
     """Raised when a requested state change is not allowed by the machine."""
 
 
-class StaleExecution(Exception):
-    """Raised when the row moved between the read and the write."""
-
-
 def is_terminal(state: Optional[str]) -> bool:
     return state in TERMINAL_EXECUTION_STATES
 

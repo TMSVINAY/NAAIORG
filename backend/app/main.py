@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -37,6 +40,7 @@ from .tickets.router import router as tickets_router
 from .tickets.service import backfill_project_organisations, ensure_default_organisation
 from .org.seed import seed_organization
 from .orchestrator import start_orchestrator, stop_orchestrator
+from .orchestrator.pubsub import bus
 
 settings = get_settings()
 
@@ -45,6 +49,45 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 log = logging.getLogger("orchestrator")
+
+
+def _install_shutdown_hook() -> list[tuple[int, Any]]:
+    """Close open streams on a stop signal before uvicorn waits on them.
+
+    Uvicorn waits for active responses before it runs the lifespan shutdown.
+    The signal hook runs first and wakes every stream, so shutdown stays fast.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return []
+    saved: list[tuple[int, Any]] = []
+    signals = [signal.SIGINT, signal.SIGTERM]
+    if hasattr(signal, "SIGBREAK"):
+        signals.append(signal.SIGBREAK)
+
+    def _handler(signum: int, frame: Any, previous: Any) -> None:
+        bus.close()
+        if callable(previous):
+            previous(signum, frame)
+        else:
+            signal.signal(signum, previous)
+            signal.raise_signal(signum)
+
+    for sig in signals:
+        try:
+            previous = signal.getsignal(sig)
+            signal.signal(sig, lambda s, f, p=previous: _handler(s, f, p))
+            saved.append((sig, previous))
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return saved
+
+
+def _restore_shutdown_hook(saved: list[tuple[int, Any]]) -> None:
+    for sig, previous in saved:
+        try:
+            signal.signal(sig, previous)
+        except (OSError, RuntimeError, ValueError):
+            continue
 
 
 @asynccontextmanager
@@ -63,10 +106,15 @@ async def lifespan(app: FastAPI):
     log.info("post-deployment organisation ready: %s (%d projects linked)",
              organisation.slug, post_deployment_backfill)
     log.info("CEO bootstrap: %s", {"created": bootstrap["created"], "email": bootstrap["email"]})
+    bus.open()
+    saved_signals = _install_shutdown_hook()
     await start_orchestrator()
     try:
         yield
     finally:
+        # Close open browser streams first so graceful shutdown is quick.
+        bus.close()
+        _restore_shutdown_hook(saved_signals)
         await stop_orchestrator()
 
 

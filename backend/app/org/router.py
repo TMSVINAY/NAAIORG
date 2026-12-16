@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from ..agents.generate import config_hash, generate_all
 from ..audit.service import audit
 from ..auth.deps import get_principal, require_ceo_or_auditor
-from ..config import DEFAULT_MODEL_TIERS, get_settings
+from ..config import DEFAULT_MODEL_TIERS
 from ..db import get_db
 from ..models import (
     AGENT_STATUSES,
@@ -22,7 +22,7 @@ from ..models import (
     Project,
     Task,
 )
-from .catalog import AGENTS, AGENT_BY_KEY, DEPARTMENTS, AgentDef, permission_rules
+from .catalog import AGENTS, AGENT_BY_KEY, DEPARTMENTS, permission_rules
 from .seed import seed_organization
 
 router = APIRouter(prefix="/api/org", tags=["org"])

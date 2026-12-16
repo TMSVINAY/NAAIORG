@@ -1,10 +1,10 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Copy, Check } from "lucide-react";
 import { toast } from "sonner";
 import { getTask, getAgents } from "../lib/api";
 import { useLive } from "../lib/queries";
 import { fmtTime } from "../lib/utils";
-import { Badge, Button, Drawer, EmptyState, ErrorState, KV, LoadingState, StatusBadge } from "./ui";
+import { Badge, Drawer, EmptyState, ErrorState, KV, LoadingState, StatusBadge } from "./ui";
 
 export function TaskDrawer({ taskId, onClose }: { taskId: string; onClose: () => void }) {
   const task = useLive(["task", taskId], () => getTask(taskId).catch(() => null), 4000);

@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -13,7 +12,6 @@ from ..db import get_db
 from ..github.service import (
     GitHubError,
     ensure_repo_checkout,
-    get_repo_activity,
     list_branches,
     switch_branch,
     fetch_branches,
@@ -25,7 +23,6 @@ from ..github.service import (
 )
 from ..governance.secrets import _encrypt, _decrypt
 from ..models import Project, GitCredential, GitHubActivity, now_ms, new_id
-from ..orchestrator.stages import STAGES
 
 router = APIRouter(prefix="/api/git", tags=["git"])
 

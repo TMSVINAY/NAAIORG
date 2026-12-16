@@ -111,7 +111,6 @@ export const getProjectGitHub = (projectId: string, refresh = false) =>
 
 export const getRequirements = (projectId: string) => get(`/api/projects/${projectId}/requirements`);
 export const getRequirementCoverage = (projectId: string) => get(`/api/projects/${projectId}/requirements/coverage`);
-export const submitProject = (projectId: string) => post(`/api/projects/${projectId}/submit`, {});
 export const startPhase = (projectId: string, phaseNumber: number) =>
   post(`/api/projects/${projectId}/phases/${phaseNumber}/start`, {});
 export const completePhase = (projectId: string, phaseNumber: number) =>
@@ -169,28 +168,21 @@ export const escalateStaleQuestions = (timeout_s?: number) =>
 
 /* -------------------------------------------------------------- activity */
 export const getActivity = (params: Record<string, unknown> = {}) => get<any[]>(`/api/activity${qs(params)}`);
-export const ACTIVITY_STREAM = "/api/stream";
 
 /* --------------------------------------------------------------- metrics */
 export const getDispatchMetrics = (hours = 24) => get(`/api/metrics/dispatch?hours=${hours}`);
 
 /* --------------------------------------------------- post-deployment review */
-export const getOrganisations = () => get<any[]>("/api/organisations");
 export const getPostDeploymentOverview = (organisationId?: string) =>
   get(`/api/post-deployment/overview${qs({ organisation_id: organisationId })}`);
-export const getPostDeploymentLearning = (organisationId?: string) =>
-  get(`/api/post-deployment/learning${qs({ organisation_id: organisationId })}`);
 export const getProjectPostDeployment = (projectId: string) =>
   get(`/api/projects/${projectId}/post-deployment`);
 export const updateProjectReview = (projectId: string, body: unknown) =>
   post(`/api/projects/${projectId}/review`, body);
-export const getProjectTickets = (projectId: string, params: Record<string, unknown> = {}) =>
-  get<any[]>(`/api/projects/${projectId}/tickets${qs(params)}`);
 export const createTicket = (projectId: string, body: unknown) =>
   post(`/api/projects/${projectId}/tickets`, body);
 export const getTickets = (params: Record<string, unknown> = {}) =>
   get<any[]>(`/api/tickets${qs(params)}`);
-export const getTicketMeta = () => get("/api/tickets/meta");
 export const getTicket = (ticketId: string) => get(`/api/tickets/${encodeURIComponent(ticketId)}`);
 export const updateTicketStatus = (ticketId: string, status: string, note = "") =>
   post(`/api/tickets/${encodeURIComponent(ticketId)}/status`, { status, note });

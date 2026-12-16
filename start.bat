@@ -24,7 +24,7 @@ timeout /t 2 /nobreak >nul
 echo.
 echo Starting Backend...
 
-start "Backend" cmd /k "cd /d %~dp0backend && .venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port 8000"
+start "Backend" cmd /k "cd /d %~dp0backend && .venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --timeout-graceful-shutdown 5"
 
 echo.
 echo Starting Frontend...

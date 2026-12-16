@@ -188,11 +188,6 @@ def can_auto_approve(db: Session, kind: str) -> bool:
     return decision_for(db, "approval", kind)["decision_level"] != HUMAN_CEO
 
 
-def can_ai_decide(db: Session, kind: str) -> bool:
-    """Alias with clearer intent for the autonomous workflow."""
-    return can_auto_approve(db, kind)
-
-
 def update_rule(
     db: Session,
     rule_id: str,

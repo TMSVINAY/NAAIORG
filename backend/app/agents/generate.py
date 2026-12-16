@@ -16,7 +16,6 @@ from ..config import AGENTS_DIR, REPO_ROOT
 from ..org.catalog import (
     AGENTS,
     DEPARTMENTS,
-    DEPARTMENT_FOLDERS,
     SHELL_ALLOWLISTS,
     AgentDef,
     permission_rules,

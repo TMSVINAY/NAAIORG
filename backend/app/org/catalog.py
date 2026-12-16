@@ -11,7 +11,6 @@ Nothing here is a "sample": these are the real definitions the orchestrator runs
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Iterable
 
 # ---------------------------------------------------------------------------
 # Model tiers — all verified zero-cost on this machine
@@ -2072,12 +2071,4 @@ def steps_for(agent: AgentDef, complexity: str = "standard") -> int:
                 "architect" if agent.tier == "architect" else "worker")
     base = DEFAULT_STEPS[base_key] + COMPLEXITY_STEP_DELTA.get(complexity, 0)
     return max(MIN_STEPS, min(MAX_STEPS, base))
-
-
-def allowed_shell_commands(agent: AgentDef) -> list[str]:
-    return list(SHELL_ALLOWLISTS.get(agent.shell_profile, []))
-
-
-def iter_agents() -> Iterable[AgentDef]:
-    return iter(AGENTS)
 

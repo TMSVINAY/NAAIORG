@@ -7,7 +7,6 @@ from the configured repository at the pinned commit.
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Response

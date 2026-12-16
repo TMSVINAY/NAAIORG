@@ -45,14 +45,22 @@ async def stream(request: Request) -> StreamingResponse:
     async def gen() -> AsyncIterator[str]:
         try:
             yield ": connected\n\n"
-            while True:
+            while not bus.closed:
                 if await request.is_disconnected():
                     break
                 try:
                     evt = await asyncio.wait_for(q.get(), timeout=15.0)
+                    if evt is None or bus.closed:
+                        break
                     yield f"event: activity\ndata: {json.dumps(evt)}\n\n"
                 except asyncio.TimeoutError:
+                    if bus.closed:
+                        break
                     yield ": heartbeat\n\n"
+                except asyncio.CancelledError:
+                    # Server shutdown cancels open responses; end the stream
+                    # without an ASGI error traceback.
+                    break
         finally:
             bus.unsubscribe(q)
 

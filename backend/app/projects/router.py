@@ -20,15 +20,12 @@ from ..intake.workspace import (
     slugify,
     validate_target_directory,
 )
-from ..github.service import GitHubError, ensure_repo_checkout, get_repo_activity, parse_repo_url, verify_repository, resolve_git_token
+from ..github.service import GitHubError, ensure_repo_checkout, get_repo_activity, verify_repository, resolve_git_token
 from ..models import (
     ActivityEvent,
     Agent,
     AgentQuestion,
-    Approval,
     Communication,
-    Decision,
-    Defect,
     GitHubActivity,
     Project,
     ProjectDocument,
@@ -41,7 +38,7 @@ from ..models import (
     Ticket,
     now_ms,
 )
-from ..orchestrator.stages import STAGES, recompute_progress, stage_tasks
+from ..orchestrator.stages import STAGES, stage_tasks
 from ..tickets.service import ensure_default_organisation, maintenance_status, ticket_counts
 from .actions import available_actions
 

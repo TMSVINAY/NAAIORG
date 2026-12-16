@@ -74,6 +74,3 @@ def token_prefix(token: str) -> str:
     """Non-sensitive display prefix for credential listings."""
     return token[:12]
 
-
-def constant_time_equals(left: str, right: str) -> bool:
-    return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))

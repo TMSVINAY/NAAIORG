@@ -10,8 +10,7 @@ from typing import Any, Optional
 from sqlalchemy.orm import Session
 
 from ..activity import emit
-from ..audit.service import audit
-from ..models import Agent, Approval, Project, Task, TaskDependency, new_id
+from ..models import Agent, Approval, Project, Task, new_id
 from ..org.catalog import AGENT_BY_KEY
 from ..tasks.engine import create_task
 
@@ -267,10 +266,6 @@ def stage_tasks(db: Session, project_id: str, stage: str) -> list[Task]:
     return db.query(Task).filter_by(project_id=project_id, phase=stage).all()
 
 
-def stage_is_active(stage: Stage, project_status: str) -> bool:
-    return project_status == stage.key
-
-
 # ---------------------------------------------------------------------------
 # Task creation
 # ---------------------------------------------------------------------------
@@ -429,15 +424,6 @@ def create_approval(db: Session, project: Project, kind: str, title: str, body: 
     return a
 
 
-def approval_documents(db: Session, project: Project, stage: str) -> list[str]:
-    out: list[str] = []
-    ws = _workspace(project)
-    for t in stage_tasks(db, project.id, stage):
-        if t.summary:
-            out.append(f"task {t.task_key}: {t.summary[:200]}")
-    return out
-
-
 # ---------------------------------------------------------------------------
 # Questions
 # ---------------------------------------------------------------------------
@@ -448,8 +434,3 @@ def answered_questions(db: Session, project_id: str) -> list[dict]:
     rows = db.query(AgentQuestion).filter_by(project_id=project_id, status="answered").all()
     return [{"question": r.question, "answer": r.answer} for r in rows]
 
-
-def open_question_count(db: Session, project_id: str) -> int:
-    from ..models import AgentQuestion
-
-    return db.query(AgentQuestion).filter_by(project_id=project_id, status="open").count()

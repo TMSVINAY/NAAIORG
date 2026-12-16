@@ -9,7 +9,7 @@ import {
   completePhase, escalateStaleQuestions, getActivity, getAgents,   getDeliverables, getDeploymentFile,
   getRequirements, getRequirementCoverage,
   getDeploymentLogs, getDiscussion, getDocumentContent, getProject, getProjectDeployment,
-  getProjectGitHub, getProjectTasks, getTask, resolveDecision, runDeploymentAction,
+  getProjectGitHub, getProjectTasks, resolveDecision, runDeploymentAction,
   getProjectBranches, fetchProjectBranches, switchProjectBranch, createProjectBranch, getProjectGitStatus,
   startPhase,
 } from "../lib/api";

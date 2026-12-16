@@ -9,6 +9,29 @@ from typing import Any
 class EventBus:
     def __init__(self) -> None:
         self._subscribers: set[asyncio.Queue] = set()
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def open(self) -> None:
+        """Accept new streams after application startup."""
+        self._closed = False
+
+    def close(self) -> None:
+        """Wake and release every open stream so shutdown is clean."""
+        self._closed = True
+        for q in list(self._subscribers):
+            while not q.empty():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+            try:
+                q.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
 
     def subscribe(self) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue(maxsize=1000)
@@ -19,6 +42,8 @@ class EventBus:
         self._subscribers.discard(q)
 
     def publish(self, event: dict[str, Any]) -> None:
+        if self._closed:
+            return
         for q in list(self._subscribers):
             try:
                 q.put_nowait(event)

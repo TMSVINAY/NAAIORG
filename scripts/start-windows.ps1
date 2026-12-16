@@ -86,7 +86,7 @@ try {
         }
         Write-Host "Starting backend on http://127.0.0.1:$BackendPort ..."
         $backend = Start-Process -FilePath $VenvPython `
-            -ArgumentList @("-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "$BackendPort") `
+            -ArgumentList @("-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "$BackendPort", "--timeout-graceful-shutdown", "5") `
             -WorkingDirectory $BackendDir -PassThru
         if (-not (Wait-ForHttp "http://127.0.0.1:$BackendPort/health" $TimeoutSeconds $backend)) {
             Fail "Backend did not become healthy on port $BackendPort within $TimeoutSeconds seconds."

@@ -39,7 +39,7 @@ from ..models import (
 )
 from ..notifications.service import notify_major
 from ..opencode.client import OpenCodeClient
-from ..org.catalog import AGENT_BY_KEY, agent_def, is_active_agent_key
+from ..org.catalog import agent_def, is_active_agent_key
 from ..governance.policy import PermissionDecision, scopes_overlap
 from ..tasks.engine import claim_execution, complete_execution, fail_execution, ready_tasks
 from . import lease as dispatcher_lease
@@ -670,13 +670,6 @@ def _raise_failure_review(db: Session, project: Project, task: Task,
     db.add(review)
     db.flush()
     return review
-
-
-def _preserve_recovery_tags(old: Optional[str], new: str) -> str:
-    """Keep durable recovery counters when a new failure text replaces the reason."""
-    kept = re.findall(r"\[(?:auto-reassign|auto-restart):\d+\]", old or "")
-    out = (new or "")[:500].strip()
-    return (out + (" " + " ".join(kept) if kept else "")).strip()
 
 
 def _report_recovery_failure(db: Session, task: Task, project: Project) -> None:
@@ -1312,51 +1305,6 @@ def _requirement_coverage_waived(db: Session, project: Project) -> bool:
     if ws is not None and (ws / "requirements" / "coverage-waiver.md").is_file():
         return True
     return False
-
-
-def _security_clear(db: Session, project: Project, stage) -> bool:
-    """Remediate critical findings automatically; bounded, then CTO risk decision."""
-    if not _critical_findings(project):
-        return True
-    fixes = [t for t in stage_tasks(db, project.id, stage.key) if t.task_key.startswith("SEC-FIX")]
-    if any(t.status != "completed" for t in fixes):
-        return False
-    if len(fixes) < SECURITY_REMEDIATION_LIMIT:
-        number = len(fixes) + 1
-        task = Task(
-            id=new_id("tsk"), project_id=project.id, task_key=f"SEC-FIX-{number}",
-            title="Remediate critical security findings",
-            description=(
-                "Critical findings were detected in security/security-report.md. Fix them, "
-                "re-run the security review, and update the reports. Do not accept risk silently."
-            ),
-            type="security", assigned_agent_id=agent_id_for(db, "app-security-auditor"),
-            priority="high", phase=stage.key, status="backlog",
-            definition_of_done="Critical findings fixed and security reports updated.",
-        )
-        db.add(task)
-        db.commit()
-        emit(
-            db, "task.created",
-            f"{task.task_key}: critical security remediation",
-            project_id=project.id, task_id=task.id, commit=True,
-        )
-        notify_major(
-            db,
-            event_key=f"security.remediation:{project.id}:{number}",
-            category="security",
-            title=f"Critical security findings require remediation: {project.name}"[:200],
-            body="Automated remediation task created. Delivery is blocked until it completes.",
-            project_id=project.id,
-            href=f"/projects/{project.id}",
-            commit=True,
-        )
-        return False
-
-    # Bounded remediation exhausted: the CTO records a residual-risk decision
-    # so the project proceeds under policy instead of stalling forever.
-    _record_security_risk_decision(db, project)
-    return True
 
 
 def _record_security_risk_decision(db: Session, project: Project) -> None:
@@ -2252,10 +2200,6 @@ def _classify_error(reason: str) -> str:
     if any(n in r for n in TRANSIENT_NEEDLES):
         return "transient"
     return "permanent"
-
-
-def _is_transient_error(reason: str) -> bool:
-    return _classify_error(reason) in ("rate_limit", "transient")
 
 
 def _jittered(seconds: float) -> float:

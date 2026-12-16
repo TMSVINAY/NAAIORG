@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { Link } from "react-router-dom";
 import { CheckCircle2, Github, Loader2 } from "lucide-react";
 import { toast } from "sonner";
@@ -16,7 +16,6 @@ export default function NewProject() {
   const [repoError, setRepoError] = useState("");
   const [verifying, setVerifying] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [stage, setStage] = useState("");
   const [created, setCreated] = useState<any>(null);
   const [submitted, setSubmitted] = useState(false);
 
@@ -63,7 +62,6 @@ export default function NewProject() {
     if (!canSubmit) return;
     setBusy(true);
     try {
-      setStage("Creating the project and verifying the repository...");
       const project: any = await createProject({
         name: name.trim(),
         description: description.trim(),
@@ -84,7 +82,6 @@ export default function NewProject() {
       if (created) setSubmitted(true);
     } finally {
       setBusy(false);
-      setStage("");
     }
   }
 

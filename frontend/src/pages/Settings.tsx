@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Check, KeyRound, Monitor, Moon, Plus, RefreshCw, Sun, Trash2 } from "lucide-react";
 import { toast } from "sonner";
-import { getDashboard, getMeta, regenerateAgents, listGitCredentials, createGitCredential, updateGitCredential, deleteGitCredential, testGitCredential } from "../lib/api";
+import { getDashboard, getMeta, regenerateAgents, listGitCredentials, createGitCredential, deleteGitCredential, testGitCredential } from "../lib/api";
 import { useLive } from "../lib/queries";
 import { useTheme } from "../lib/utils";
 import { Badge, Button, Card, CardHeader, EmptyState, KV, LoadingState, PageHeader } from "../components/ui";

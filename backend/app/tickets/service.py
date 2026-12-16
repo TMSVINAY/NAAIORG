@@ -27,7 +27,6 @@ from sqlalchemy.orm import Session
 from ..activity import emit
 from ..audit.service import audit
 from ..models import (
-    MAINTENANCE_STATUSES,
     TICKET_ACTIVE_STATUSES,
     TICKET_CATEGORIES,
     TICKET_CATEGORY_LABELS,
@@ -82,10 +81,6 @@ CATEGORY_OWNER: dict[str, tuple[str, str]] = {
 
 def category_label(category: str | None) -> str:
     return TICKET_CATEGORY_LABELS.get(category or "", (category or "").replace("_", " ").title())
-
-
-def ticket_active(status: str | None) -> bool:
-    return (status or "") in ACTIVE_TICKET_SET
 
 
 def maintenance_status(tickets: Iterable[Ticket]) -> str:

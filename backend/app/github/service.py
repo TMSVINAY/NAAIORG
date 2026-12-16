@@ -15,11 +15,9 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import quote, urlparse
+from urllib.parse import quote
 
 import httpx
-
-from ..config import get_settings
 
 log = logging.getLogger("orchestrator.github")
 
@@ -542,49 +540,6 @@ def create_branch(repo_dir: Path, branch_name: str, base: Optional[str] = None,
     if proc.returncode != 0:
         raise GitHubError(_redact(proc.stderr or proc.stdout or "branch creation failed", token)[:500])
     return {"status": "created", "branch": branch_name}
-
-
-def commit_all(repo_dir: Path, message: str, token: Optional[str] = None) -> dict[str, Any]:
-    if token is None:
-        token = get_github_token()
-    _run_git(["add", "-A"], cwd=repo_dir, token=token)
-    proc = _run_git(["commit", "-m", message], cwd=repo_dir, token=token)
-    if proc.returncode != 0:
-        out = (proc.stdout or "") + (proc.stderr or "")
-        if "nothing to commit" in out.lower():
-            return {"status": "no_changes"}
-        raise GitHubError(_redact(out.strip() or "commit failed", token)[:500])
-    sha = _run_git(["rev-parse", "HEAD"], cwd=repo_dir, token=token)
-    return {"status": "committed", "sha": (sha.stdout or "").strip()}
-
-
-def push_branch(repo_dir: Path, branch_name: str, token: Optional[str] = None) -> dict[str, Any]:
-    if token is None:
-        token = get_github_token()
-    proc = _run_git(["push", "-u", "origin", branch_name], cwd=repo_dir, token=token)
-    if proc.returncode != 0:
-        raise GitHubError(_redact(proc.stderr or proc.stdout or "push failed", token)[:500])
-    return {"status": "pushed", "branch": branch_name}
-
-
-def create_pull_request(repo_url: str, title: str, head: str, base: str, body: str = "") -> dict[str, Any]:
-    ref = parse_repo_url(repo_url)
-    token = get_github_token()
-    if not token:
-        raise GitHubError("A GitHub token is required to create pull requests.")
-    resp = _request("POST", f"/repos/{ref.owner}/{ref.name}/pulls", token,
-                    json={"title": title, "head": head, "base": base, "body": body})
-    if resp.status_code in (401, 403, 404):
-        _raise_for_github(resp, ref.owner, ref.name)
-    if resp.status_code >= 400:
-        detail = ""
-        try:
-            detail = resp.json().get("message") or ""
-        except Exception:
-            detail = resp.text[:200]
-        raise GitHubError(f"Pull request creation failed: {detail[:300]}")
-    data = resp.json()
-    return {"number": data.get("number"), "url": data.get("html_url"), "state": data.get("state")}
 
 
 def get_repo_activity(repo_url: str, limit: int = 10,
