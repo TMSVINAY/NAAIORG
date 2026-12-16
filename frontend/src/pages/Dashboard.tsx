@@ -138,7 +138,7 @@ export default function Dashboard() {
 
       {/* Dispatcher efficiency */}
       <Card>
-        <CardHeader eyebrow="Sprint 1 telemetry" title="Dispatcher performance"
+        <CardHeader eyebrow="Dispatcher telemetry" title="Dispatcher performance"
           subtitle="Queue wait, execution latency and token spend recorded per task execution over the last 24 hours."
           action={<Badge tone={m.executions ? "info" : "neutral"}>{m.executions ?? 0} executions</Badge>} />
         <div className="grid grid-cols-2 divide-line border-b border-line md:grid-cols-3 xl:grid-cols-6 xl:divide-x">
@@ -161,7 +161,6 @@ export default function Dashboard() {
           <span>Failed <strong className="font-mono text-ink">{m.failed ?? 0}</strong></span>
           <span>Running <strong className="font-mono text-ink">{m.running ?? 0}</strong></span>
           <span>Spend <strong className="font-mono text-ink">${(m.cost_usd ?? 0).toFixed(4)}</strong></span>
-          <span className="ml-auto text-faint">GET /api/metrics/dispatch</span>
         </div>
       </Card>
 

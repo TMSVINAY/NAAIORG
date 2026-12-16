@@ -249,7 +249,7 @@ export default function Organisation() {
                 <div className="mt-2 border-t border-line pt-2"><KpiList kpis={e.kpis} /></div>
               </div>
             ))}
-            {!execList.length ? <EmptyState title="No executive data" hint="The council appears when Phase 1 agents are seeded." /> : null}
+            {!execList.length ? <EmptyState title="No executive data" hint="The executive council appears when agents are available." /> : null}
           </div>
         </Card>
 
