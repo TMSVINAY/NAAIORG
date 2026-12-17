@@ -152,6 +152,7 @@ class ObservabilityMiddleware:
 
 def health_indicators() -> dict[str, Any]:
     """Return only facts backed by stored data or local integration checks."""
+    import os
     from pathlib import Path
     from sqlalchemy import func, text
 

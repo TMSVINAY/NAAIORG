@@ -79,8 +79,13 @@ export function ProjectActions({ project, onChanged, compact }: {
   );
 }
 
-export function ProjectCard({ project, onChanged }: { project: any; onChanged?: () => void }) {
+export function ProjectCard({ project, onChanged, verification }: {
+  project: any; onChanged?: () => void;
+  verification?: { label: string; tone: "ok" | "danger" | "warn" | "info" | "neutral" | "accent" } | null;
+}) {
   const status = project.effective_status || project.status;
+  const activeTasks = ["assigned", "in_progress", "under_review", "testing"]
+    .reduce((sum, key) => sum + Number(project.tasks_by_status?.[key] || 0), 0);
   return (
     <Card className="group flex flex-col p-4 transition-colors hover:border-line-strong">
       <div className="flex items-start gap-2">
@@ -93,6 +98,15 @@ export function ProjectCard({ project, onChanged }: { project: any; onChanged?: 
 
       {project.description ? <p className="mt-2.5 line-clamp-2 text-[11.5px] leading-relaxed text-muted">{project.description}</p> : null}
 
+      {project.github_repo_url ? (
+        <div className="mt-2 truncate font-mono text-[10px] text-sky">
+          {project.github_repo_owner && project.github_repo_name
+            ? `${project.github_repo_owner}/${project.github_repo_name}`
+            : project.github_repo_url}
+          <span className="text-faint"> · {project.github_working_branch || project.github_default_branch || "—"}</span>
+        </div>
+      ) : null}
+
       <div className="mt-3.5">
         <ProgressBar value={project.progress_pct} label={`${project.name} progress`} />
       </div>
@@ -100,12 +114,17 @@ export function ProjectCard({ project, onChanged }: { project: any; onChanged?: 
       <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[10.5px] text-faint">
         <span className="inline-flex items-center gap-1"><CircleDot size={10} />{project.current_stage || status}</span>
         <span className="font-mono">{project.tasks_completed || 0}/{project.tasks_total || 0} tasks</span>
+        <span className="font-mono">{activeTasks} active</span>
+        {project.tasks_failed ? <span className="font-mono text-rose">{project.tasks_failed} failed</span> : null}
         {project.open_questions ? <span className="text-amber">{project.open_questions} questions</span> : null}
         <span className="ml-auto">{timeAgo(project.updated_at)}</span>
       </div>
 
-      <div className="mt-3 flex items-center justify-between border-t border-line pt-2.5">
-        <StatusBadge status={status} />
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <StatusBadge status={status} />
+          {verification ? <Badge tone={verification.tone} dot>{verification.label}</Badge> : null}
+        </div>
         <Link to={`/projects/${project.id}`} className="inline-flex items-center gap-1 text-[10.5px] font-medium text-muted no-underline hover:text-ink">
           Open <ArrowUpRight size={11} />
         </Link>

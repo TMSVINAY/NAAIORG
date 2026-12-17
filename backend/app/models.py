@@ -874,6 +874,11 @@ class Decision(Base, TimestampMixin):
     # projects are independent discussion/decision contexts.
     seq: Mapped[int] = mapped_column(Integer, default=1)
     kind: Mapped[str] = mapped_column(String(40), default="technical")
+    # Phase 4: decision intelligence fields
+    phase: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    confidence: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    impact: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    result: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="proposed")
     title: Mapped[str] = mapped_column(String(300), nullable=False)
     body: Mapped[str] = mapped_column(Text, default="")

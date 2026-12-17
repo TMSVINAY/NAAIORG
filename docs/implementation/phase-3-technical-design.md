@@ -1,8 +1,7 @@
 # Phase 3 — Technical design: durable execution, agent reliability and recovery
 
-Status: **design only, revision 2**. No application code, model, migration, test or
-configuration was changed. Nothing was staged or committed. Implementation waits for explicit
-authorization.
+Status: **implemented (Phase 3 complete)**. Application code, models, migrations, tests and
+configuration are in place. See `docs/ENHANCEMENT_PROGRESS.md` for the verified summary.
 
 Revision 2 applies the user's architectural requirements A–E (sections 7, 8, 11, 13, 14) and
 resolves the five open decisions from revision 1 (section 20). Where revision 1 and revision 2

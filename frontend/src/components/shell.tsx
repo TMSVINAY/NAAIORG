@@ -2,8 +2,10 @@ import * as React from "react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
 import * as Dialog from "@radix-ui/react-dialog";
 import {
-  BookOpen, Cpu, FileBarChart, FolderKanban, Gavel, GitBranch, LayoutDashboard,
-  ListTodo, LogOut, MessagesSquare, Moon, Network, PanelLeftClose, PanelLeftOpen, Plus, Search, Settings2, Sun, UsersRound, Command as CommandIcon, ClipboardCheck,
+  Activity, Bell, BookOpen, ClipboardCheck, Cpu, FileBarChart, FolderKanban, Gavel, GitBranch,
+  Github, History, LayoutDashboard, ListTodo, LogOut, Menu, MessagesSquare, Moon, Network,
+  PanelLeftClose, PanelLeftOpen, Plus, Rocket, Search, Settings2, ShieldCheck, Sun, UsersRound,
+  X, Command as CommandIcon,
 } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { getProjects } from "../lib/api";
@@ -14,36 +16,55 @@ import { NotificationBell, useNotifications } from "./notifications";
 type NavItem = { to: string; label: string; icon: React.ComponentType<any>; end?: boolean };
 
 const NAV: { group?: string; items: NavItem[] }[] = [
-  { items: [
-    { to: "/", label: "Overview", icon: LayoutDashboard, end: true },
+  { group: "Overview", items: [
+    { to: "/", label: "Dashboard", icon: LayoutDashboard, end: true },
+  ] },
+  { group: "Engineering", items: [
     { to: "/projects", label: "Projects", icon: FolderKanban },
-    { to: "/tasks", label: "Tasks", icon: ListTodo },
-    { to: "/workflow", label: "Workflow", icon: GitBranch },
+    { to: "/lifecycle", label: "Lifecycle Management", icon: GitBranch },
+    { to: "/tasks", label: "Task Board", icon: ListTodo },
+    { to: "/executions", label: "Agent Executions", icon: Activity },
+    { to: "/repository-verification", label: "Repository Verification", icon: ShieldCheck },
+    { to: "/quality", label: "Quality and Evidence", icon: ClipboardCheck },
   ] },
-  { group: "Organisation", items: [
-    { to: "/organisation", label: "Organisation", icon: Network },
-    { to: "/agents", label: "Agents", icon: UsersRound },
-    { to: "/discussion", label: "Discussion", icon: MessagesSquare },
-    { to: "/decisions", label: "Decision centre", icon: Gavel },
+  { group: "Organization", items: [
+    { to: "/organisation", label: "Organization Structure", icon: Network },
+    { to: "/agents", label: "Agents and Departments", icon: UsersRound },
+    { to: "/decisions", label: "Decisions", icon: Gavel },
   ] },
-  { group: "Delivery", items: [
-    { to: "/reports", label: "Reports", icon: FileBarChart },
-    { to: "/post-deployment", label: "Post-deployment", icon: ClipboardCheck },
-    { to: "/documentation", label: "Documentation", icon: BookOpen },
+  { group: "Operations", items: [
+    { to: "/deployments", label: "Deployments", icon: Rocket },
+    { to: "/operations", label: "Operations and Monitoring", icon: Activity },
+    { to: "/activity", label: "Activity and Audit History", icon: History },
   ] },
-  { group: "System", items: [
-    { to: "/models", label: "Models", icon: Cpu },
+  { group: "Administration", items: [
+    { to: "/github", label: "GitHub Integration", icon: Github },
     { to: "/settings", label: "Settings", icon: Settings2 },
   ] },
 ];
 
-const ALL_ITEMS: NavItem[] = NAV.flatMap((g) => g.items).concat({ to: "/new-project", label: "New project", icon: Plus });
+const LEGACY_ITEMS: NavItem[] = [
+  { to: "/new-project", label: "New project", icon: Plus },
+  { to: "/workflow", label: "Workflow monitor", icon: GitBranch },
+  { to: "/post-deployment", label: "Post-deployment centre", icon: ClipboardCheck },
+  { to: "/reports", label: "Reports and deliverables", icon: FileBarChart },
+  { to: "/documentation", label: "Documentation", icon: BookOpen },
+  { to: "/discussion", label: "Discussion centre", icon: MessagesSquare },
+  { to: "/models", label: "Models", icon: Cpu },
+  { to: "/notifications", label: "Notifications", icon: Bell },
+];
+
+const ALL_ITEMS: NavItem[] = NAV.flatMap((g) => g.items).concat(LEGACY_ITEMS);
 
 const BREADCRUMBS: Record<string, string> = {
-  projects: "Projects", organisation: "Organisation", agents: "Agents", workflow: "Workflow",
-  reports: "Reports", settings: "Settings", models: "Models", discussion: "Discussion",
-  decisions: "Decision centre", tasks: "Tasks", notifications: "Notifications",
-  documentation: "Documentation", "new-project": "New project",
+  projects: "Projects", lifecycle: "Lifecycle Management", tasks: "Task Board",
+  executions: "Agent Executions", "repository-verification": "Repository Verification",
+  quality: "Quality and Evidence", organisation: "Organization Structure",
+  agents: "Agents and Departments", decisions: "Decisions", deployments: "Deployments",
+  operations: "Operations and Monitoring", activity: "Activity and Audit History",
+  github: "GitHub Integration", settings: "Settings", notifications: "Notifications",
+  "new-project": "New project", workflow: "Workflow", reports: "Reports",
+  documentation: "Documentation", discussion: "Discussion centre", models: "Models",
   "post-deployment": "Post-deployment",
 };
 
@@ -88,13 +109,50 @@ function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenChange: (
   );
 }
 
+/* ------------------------------------------------------------- navigation */
+function NavGroups({ collapsed, onNavigate }: { collapsed: boolean; onNavigate?: () => void }) {
+  const { unread } = useNotifications();
+  return (
+    <>
+      {NAV.map((group, gi) => (
+        <React.Fragment key={group.group ?? `g${gi}`}>
+          {group.group && !collapsed ? (
+            <div className="px-4 pt-3 pb-1 font-mono text-[9.5px] uppercase tracking-[0.14em] text-faint">{group.group}</div>
+          ) : group.group ? <div className="my-1.5 h-px w-6 mx-auto bg-line" aria-hidden /> : null}
+          {group.items.map((item) => {
+            const link = (
+              <NavLink to={item.to} end={item.end} aria-label={item.label} onClick={onNavigate}
+                className={({ isActive }) => cn(
+                  "relative flex items-center gap-3 px-3 py-2 text-muted transition-colors hover:bg-inset hover:text-ink",
+                  isActive && "bg-signal-soft text-signal",
+                  collapsed && "justify-center px-0",
+                )}>
+                {({ isActive }) => (<>
+                  {isActive ? <span className="absolute left-0 top-2 bottom-2 w-[2px] bg-signal" aria-hidden /> : null}
+                  <item.icon size={16} strokeWidth={1.7} className="shrink-0" />
+                  {!collapsed ? <span className="truncate text-[12px]">{item.label}</span> : null}
+                  {item.to === "/decisions" && unread > 0 ? <span className="absolute right-2 top-2 h-1 w-1 rounded-full bg-signal" /> : null}
+                </>)}
+              </NavLink>
+            );
+            return collapsed ? (
+              <Tooltip key={item.to} label={item.label} side="right">{link}</Tooltip>
+            ) : (
+              <React.Fragment key={item.to}>{link}</React.Fragment>
+            );
+          })}
+        </React.Fragment>
+      ))}
+    </>
+  );
+}
+
 /* ------------------------------------------------------------------- rail */
 function Rail({ collapsed, onOpenPalette }: { collapsed: boolean; onOpenPalette: () => void }) {
-  const { unread } = useNotifications();
-  const width = collapsed ? "w-[62px]" : "w-[220px]";
+  const width = collapsed ? "w-[62px]" : "w-[228px]";
   return (
     <aside id="app-sidebar"
-      className={cn("sticky top-0 z-50 flex h-screen shrink-0 flex-col overflow-x-hidden border-r border-line bg-surface transition-[width] duration-200", width)}>
+      className={cn("sticky top-0 z-50 hidden h-screen shrink-0 flex-col overflow-x-hidden border-r border-line bg-surface transition-[width] duration-200 lg:flex", width)}>
       {/* Branding only; the single collapse/expand control lives in the header. */}
       <div className={cn("flex h-14 shrink-0 items-center border-b border-line",
         collapsed ? "justify-center" : "px-3")}>
@@ -107,35 +165,7 @@ function Rail({ collapsed, onOpenPalette }: { collapsed: boolean; onOpenPalette:
       </div>
 
       <nav className="flex w-full flex-1 flex-col gap-1 overflow-y-auto py-3" aria-label="Main navigation">
-        {NAV.map((group, gi) => (
-          <React.Fragment key={group.group ?? `g${gi}`}>
-            {group.group && !collapsed ? (
-              <div className="px-4 pt-2 pb-1 font-mono text-[9.5px] uppercase tracking-[0.14em] text-faint">{group.group}</div>
-            ) : group.group ? <div className="my-1.5 h-px w-6 mx-auto bg-line" aria-hidden /> : null}
-            {group.items.map((item) => {
-              const link = (
-                <NavLink to={item.to} end={item.end} aria-label={item.label}
-                  className={({ isActive }) => cn(
-                    "relative flex items-center gap-3 px-3 py-2 text-muted transition-colors hover:bg-inset hover:text-ink",
-                    isActive && "bg-signal-soft text-signal",
-                    collapsed && "justify-center px-0",
-                  )}>
-                  {({ isActive }) => (<>
-                    {isActive ? <span className="absolute left-0 top-2 bottom-2 w-[2px] bg-signal" aria-hidden /> : null}
-                    <item.icon size={16} strokeWidth={1.7} className="shrink-0" />
-                    {!collapsed ? <span className="truncate text-[12px]">{item.label}</span> : null}
-                    {item.to === "/decisions" && unread > 0 ? <span className="absolute right-2 top-2 h-1 w-1 rounded-full bg-signal" /> : null}
-                  </>)}
-                </NavLink>
-              );
-              return collapsed ? (
-                <Tooltip key={item.to} label={item.label} side="right">{link}</Tooltip>
-              ) : (
-                <React.Fragment key={item.to}>{link}</React.Fragment>
-              );
-            })}
-          </React.Fragment>
-        ))}
+        <NavGroups collapsed={collapsed} />
       </nav>
 
       <div className="border-t border-line p-2">
@@ -185,8 +215,8 @@ function ProjectSwitcher() {
   );
 }
 
-function Header({ onOpenPalette, onOpenNotifications, user, onLogout, onToggleSidebar, collapsed }: {
-  onOpenPalette: () => void; onOpenNotifications: () => void;
+function Header({ onOpenPalette, onOpenNotifications, onOpenMobileNav, user, onLogout, onToggleSidebar, collapsed }: {
+  onOpenPalette: () => void; onOpenNotifications: () => void; onOpenMobileNav: () => void;
   user: any; onLogout: () => void; onToggleSidebar: () => void; collapsed: boolean;
 }) {
   const { setTheme } = useTheme();
@@ -196,10 +226,15 @@ function Header({ onOpenPalette, onOpenNotifications, user, onLogout, onToggleSi
 
   return (
     <header className="sticky top-0 z-40 flex h-14 shrink-0 items-center gap-3 border-b border-line bg-paper/90 px-4 backdrop-blur-md sm:px-6">
-      {/* The single sidebar toggle lives in the sticky header. */}
+      {/* Mobile navigation drawer trigger. */}
+      <button onClick={onOpenMobileNav} aria-label="Open navigation menu" aria-controls="mobile-navigation"
+        className="grid h-8 w-8 shrink-0 place-items-center border border-line-strong bg-surface text-muted hover:border-ink hover:text-ink lg:hidden">
+        <Menu size={16} />
+      </button>
+      {/* The single desktop sidebar toggle lives in the sticky header. */}
       <button onClick={onToggleSidebar} aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
         aria-expanded={!collapsed} aria-controls="app-sidebar" title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-        className="grid h-8 w-8 shrink-0 place-items-center border border-line-strong bg-surface text-muted hover:border-ink hover:text-ink">
+        className="hidden h-8 w-8 shrink-0 place-items-center border border-line-strong bg-surface text-muted hover:border-ink hover:text-ink lg:grid">
         {collapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
       </button>
       <Breadcrumbs />
@@ -234,19 +269,52 @@ function Header({ onOpenPalette, onOpenNotifications, user, onLogout, onToggleSi
   );
 }
 
+/* ------------------------------------------------------------- mobile nav */
+function MobileNavigation({ open, onClose }: { open: boolean; onClose: () => void }) {
+  return (
+    <Dialog.Root open={open} onOpenChange={(v) => { if (!v) onClose(); }}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-[150] bg-[#0b0c0e]/50 backdrop-blur-[2px]" />
+        <Dialog.Content id="mobile-navigation"
+          className="fixed inset-y-0 left-0 z-[151] flex w-[min(86vw,300px)] flex-col border-r border-line-strong bg-surface shadow-2xl">
+          <div className="flex h-14 shrink-0 items-center justify-between border-b border-line px-3">
+            <Dialog.Title className="flex items-center gap-2 text-[12px] font-semibold">
+              <span className="grid h-7 w-7 place-items-center border border-ink">
+                <span className="h-3 w-3 border-l-2 border-t-2 border-signal" style={{ transform: "rotate(45deg)" }} />
+              </span>
+              AI Organisation
+            </Dialog.Title>
+            <button onClick={onClose} aria-label="Close navigation menu"
+              className="grid h-8 w-8 place-items-center border border-line-strong text-muted hover:text-ink">
+              <X size={15} />
+            </button>
+          </div>
+          <nav className="flex flex-1 flex-col gap-1 overflow-y-auto py-3" aria-label="Mobile navigation">
+            <NavGroups collapsed={false} onNavigate={onClose} />
+          </nav>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
 /* ------------------------------------------------------------------- page */
 export default function AppShell({ children, user, onLogout }: {
   children: React.ReactNode; user: any; onLogout: () => void;
 }) {
   const [palette, setPalette] = React.useState(false);
+  const [mobileOpen, setMobileOpen] = React.useState(false);
   const [collapsed, setCollapsed] = React.useState<boolean>(() => {
     try { return localStorage.getItem("sidebar-collapsed") === "1"; } catch { return false; }
   });
   const nav = useNavigate();
+  const location = useLocation();
 
   React.useEffect(() => {
     try { localStorage.setItem("sidebar-collapsed", collapsed ? "1" : "0"); } catch { /* noop */ }
   }, [collapsed]);
+
+  React.useEffect(() => { setMobileOpen(false); }, [location.pathname]);
 
   // Keep the rail out of the way on narrow viewports: collapse when the
   // window shrinks below the desktop breakpoint. The user can still expand it
@@ -275,6 +343,7 @@ export default function AppShell({ children, user, onLogout }: {
       <Rail collapsed={collapsed} onOpenPalette={() => setPalette(true)} />
       <div className="flex h-screen min-w-0 flex-1 flex-col">
         <Header onOpenPalette={() => setPalette(true)} onOpenNotifications={() => nav("/notifications")}
+          onOpenMobileNav={() => setMobileOpen(true)}
           user={user} onLogout={onLogout} onToggleSidebar={toggle} collapsed={collapsed} />
         <main className="canvas-grid min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
           <div className="mx-auto w-full max-w-[1500px] space-y-6 pb-16">{children}</div>
@@ -285,6 +354,7 @@ export default function AppShell({ children, user, onLogout }: {
         </footer>
       </div>
       <CommandPalette open={palette} onOpenChange={setPalette} />
+      <MobileNavigation open={mobileOpen} onClose={() => setMobileOpen(false)} />
     </div>
   );
 }

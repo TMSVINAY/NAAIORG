@@ -21,9 +21,17 @@ const Workflow = lazy(() => import("./pages/Workflow"));
 const Reports = lazy(() => import("./pages/Reports"));
 const PostDeployment = lazy(() => import("./pages/PostDeployment"));
 const Settings = lazy(() => import("./pages/Settings"));
+const Lifecycle = lazy(() => import("./pages/Lifecycle"));
+const TaskBoard = lazy(() => import("./pages/TaskBoard"));
+const Executions = lazy(() => import("./pages/Executions"));
+const RepositoryVerification = lazy(() => import("./pages/RepositoryVerification"));
+const QualityEvidence = lazy(() => import("./pages/QualityEvidence"));
+const Deployments = lazy(() => import("./pages/Deployments"));
+const Operations = lazy(() => import("./pages/Operations"));
+const ActivityAudit = lazy(() => import("./pages/ActivityAudit"));
+const GitHubIntegration = lazy(() => import("./pages/GitHubIntegration"));
 const DiscussionCentre = lazy(() => import("./pages/Collaboration").then((m) => ({ default: m.DiscussionCentre })));
 const DecisionCentre = lazy(() => import("./pages/Collaboration").then((m) => ({ default: m.DecisionCentre })));
-const TasksCentre = lazy(() => import("./pages/Collaboration").then((m) => ({ default: m.TasksCentre })));
 const DocumentationCentre = lazy(() => import("./pages/Collaboration").then((m) => ({ default: m.DocumentationCentre })));
 
 function RouteFallback() {
@@ -83,11 +91,19 @@ export default function App() {
             <Route path="/projects" element={<ProjectList />} />
             <Route path="/projects/:id" element={<ProjectDetail />} />
             <Route path="/new-project" element={<NewProject />} />
+            <Route path="/lifecycle" element={<Lifecycle />} />
+            <Route path="/tasks" element={<TaskBoard />} />
+            <Route path="/executions" element={<Executions />} />
+            <Route path="/repository-verification" element={<RepositoryVerification />} />
+            <Route path="/quality" element={<QualityEvidence />} />
+            <Route path="/deployments" element={<Deployments />} />
+            <Route path="/operations" element={<Operations />} />
+            <Route path="/activity" element={<ActivityAudit />} />
+            <Route path="/github" element={<GitHubIntegration />} />
             <Route path="/organisation" element={<Organisation />} />
             <Route path="/agents" element={<Agents />} />
             <Route path="/discussion" element={<DiscussionCentre />} />
             <Route path="/decisions" element={<DecisionCentre />} />
-            <Route path="/tasks" element={<TasksCentre />} />
             <Route path="/workflow" element={<Workflow />} />
             <Route path="/reports" element={<Reports />} />
             <Route path="/post-deployment" element={<PostDeployment />} />

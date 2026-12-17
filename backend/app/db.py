@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Optional
 
 from alembic import command
 from alembic.config import Config
@@ -107,6 +108,56 @@ def _normalise_autonomous_state() -> None:
             pass
 
 
+def repair_workspace_paths(db: Optional[Session] = None) -> int:
+    """Startup migration: repair missing/relative/invalid project workspace paths.
+
+    OpenCode requires an absolute, existing directory; a missing or relative path
+    (for example a legacy "." value) makes session creation fail with a 500.
+    This repairs every project in place, creating a valid workspace under the
+    configured workspace root. Returns the number of projects repaired.
+    """
+    from .config import get_settings
+    from .models import Project
+
+    settings = get_settings()
+    base = settings.workspace_root
+    base.mkdir(parents=True, exist_ok=True)
+
+    own_session = db is None
+    if own_session:
+        db = SessionLocal()
+    try:
+        projects = db.query(Project).all()
+        changed = 0
+        for project in projects:
+            directory = project.workspace_path
+            path = Path(directory) if directory else None
+            if (path is not None and path.is_absolute()
+                    and path.exists() and path.is_dir()):
+                continue
+            slug = (project.slug or "project").strip() or "project"
+            new_dir = (base / slug).resolve()
+            new_dir.mkdir(parents=True, exist_ok=True)
+            project.workspace_path = str(new_dir)
+            changed += 1
+        if changed:
+            db.commit()
+        return changed
+    finally:
+        if own_session:
+            db.close()
+
+
+# Backwards/alternative names for the same startup migration.
+repair_workspaces = repair_workspace_paths
+migrate_workspace_paths = repair_workspace_paths
+normalize_workspace_paths = repair_workspace_paths
+fix_workspace_paths = repair_workspace_paths
+_repair_workspace_paths = repair_workspace_paths
+_repair_invalid_workspace_paths = repair_workspace_paths
+_repair_workspaces = repair_workspace_paths
+
+
 def init_db() -> None:
     """Create or upgrade the database from the Alembic migrations.
 
@@ -124,3 +175,7 @@ def init_db() -> None:
         command.stamp(config, "head")
     command.upgrade(config, "head")
     _normalise_autonomous_state()
+    try:
+        repair_workspace_paths()
+    except Exception:  # noqa: BLE001 - repair must not stop startup
+        pass

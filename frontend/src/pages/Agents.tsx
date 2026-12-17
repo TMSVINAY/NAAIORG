@@ -146,25 +146,61 @@ export default function Agents() {
               ) : <EmptyState title="No assigned tasks" />
             ) : null}
 
-            {tab === "permissions" ? (
-              <div className="space-y-4">
-                <div>
-                  <div className="eyebrow mb-1.5">Write scope</div>
-                  <div className="flex flex-wrap gap-1">
-                    {(selected.write_scope || []).map((s: string) => <span key={s} className="border border-line bg-inset px-1.5 py-0.5 font-mono text-[9.5px]">{s}</span>)}
-                    {!(selected.write_scope || []).length ? <span className="text-[11px] text-faint">none</span> : null}
+            {tab === "permissions" ? (() => {
+              const rules: any[] = selected.permission_rules || [];
+              const denyRules = rules.filter((r: any) => String(r?.effect || r?.mode || "").toLowerCase() === "deny" || String(r?.action || "").toLowerCase().includes("deny"));
+              const restrictedPaths = denyRules
+                .map((r: any) => r.path || r.paths || r.resource || r.target)
+                .filter((value: any) => typeof value === "string" && (value.includes("/") || /path|file|dir/i.test(value)));
+              const restrictedTools = denyRules
+                .map((r: any) => r.tool || r.tools || r.action)
+                .filter((value: any) => typeof value === "string" && !value.includes("/"));
+              const prohibited: string[] = Array.isArray(selected.prohibited) ? selected.prohibited : [];
+              return (
+                <div className="space-y-4">
+                  <div>
+                    <div className="eyebrow mb-1.5">Allowed tools</div>
+                    <div className="flex flex-wrap gap-1">
+                      {(selected.assigned_tools || []).map((t: string) => <span key={t} className="border border-line bg-inset px-1.5 py-0.5 font-mono text-[9.5px]">{t}</span>)}
+                      {!(selected.assigned_tools || []).length ? <span className="text-[11px] text-faint">none</span> : null}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="eyebrow mb-1.5">Allowed file paths (write scope)</div>
+                    <div className="flex flex-wrap gap-1">
+                      {(selected.write_scope || []).map((s: string) => <span key={s} className="border border-line bg-inset px-1.5 py-0.5 font-mono text-[9.5px]">{s}</span>)}
+                      {!(selected.write_scope || []).length ? <span className="text-[11px] text-faint">none</span> : null}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="eyebrow mb-1.5">Restricted tools</div>
+                    <div className="flex flex-wrap gap-1">
+                      {[...restrictedTools, ...prohibited].filter((value, index, arr) => arr.indexOf(value) === index).map((t: string) => (
+                        <span key={t} className="border border-rose/40 bg-rose-soft px-1.5 py-0.5 font-mono text-[9.5px] text-rose">{t}</span>
+                      ))}
+                      {![...restrictedTools, ...prohibited].length ? <span className="text-[11px] text-faint">none recorded</span> : null}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="eyebrow mb-1.5">Restricted file paths</div>
+                    <div className="flex flex-wrap gap-1">
+                      {restrictedPaths.map((entry: string) => (
+                        <span key={entry} className="border border-rose/40 bg-rose-soft px-1.5 py-0.5 font-mono text-[9.5px] text-rose">{entry}</span>
+                      ))}
+                      {!restrictedPaths.length ? <span className="text-[11px] text-faint">none recorded</span> : null}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="eyebrow mb-1.5">Prohibited actions</div>
+                    <p className="m-0 text-[11px] text-muted">{prohibited.join(", ") || "none recorded"}</p>
+                  </div>
+                  <div>
+                    <div className="eyebrow mb-1.5">Permission rules (read-only, enforced by backend)</div>
+                    <pre className="doc-view">{JSON.stringify(rules, null, 2)}</pre>
                   </div>
                 </div>
-                <div>
-                  <div className="eyebrow mb-1.5">Tools</div>
-                  <p className="m-0 text-[11px] text-muted">{(selected.assigned_tools || []).join(", ") || "none"}</p>
-                </div>
-                <div>
-                  <div className="eyebrow mb-1.5">Permission rules</div>
-                  <pre className="doc-view">{JSON.stringify(selected.permission_rules || [], null, 2)}</pre>
-                </div>
-              </div>
-            ) : null}
+              );
+            })() : null}
 
             {tab === "activity" ? <ActivityTimeline items={activity.data || []} emptyLabel="No recent agent activity" /> : null}
           </div>

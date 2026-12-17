@@ -30,6 +30,9 @@ from .notifications.router import router as notifications_router
 from .org.router import router as org_router
 from .opencode.events import router as bridge_router
 from .projects.router import router as projects_router
+from .lifecycle_router import router as lifecycle_router
+from .executions_router import router as executions_router
+from .portfolio_router import router as portfolio_router
 from .deployment.router import router as deployment_router
 from .git.router import router as git_router
 from .tasks.router import router as tasks_router
@@ -169,6 +172,9 @@ def create_app() -> FastAPI:
     app.include_router(org_router)
     app.include_router(bridge_router)
     app.include_router(projects_router)
+    app.include_router(lifecycle_router)
+    app.include_router(executions_router)
+    app.include_router(portfolio_router)
     app.include_router(deployment_router)
     app.include_router(git_router)
     app.include_router(tasks_router)

@@ -309,5 +309,8 @@ def test_extract_usage_handles_payload_variants():
     assert service._extract_usage(
         {"usage": {"inputTokens": 10, "outputTokens": 5, "totalCost": 0.02}}
     ) == (10, 5, 0.02)
+    assert service._extract_usage(
+        {"tokens": {"input": 10, "output": 5}, "cost": 0.02}
+    ) == (10, 5, 0.02)
     assert service._extract_usage({"input_tokens": 3}) == (3, None, None)
     assert service._extract_usage({"usage": {"prompt_tokens": 7, "completion_tokens": 2}}) == (7, 2, None)

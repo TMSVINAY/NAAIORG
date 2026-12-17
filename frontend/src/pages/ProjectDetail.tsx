@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useLocation, useNavigate, useParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import {
   Activity, AlertTriangle, Boxes, CheckCircle2, Code2, FileText,
   Github, Lock, MessageSquare, Play, RefreshCw, Square,
@@ -7,42 +7,50 @@ import {
 import { toast } from "sonner";
 import {
   completePhase, escalateStaleQuestions, getActivity, getAgents,   getDeliverables, getDeploymentFile,
-  getRequirements, getRequirementCoverage,
+  getRequirements, getRequirementCoverage, getRepositoryVerification,
   getDeploymentLogs, getDiscussion, getDocumentContent, getProject, getProjectDeployment,
   getProjectGitHub, getProjectTasks, resolveDecision, runDeploymentAction,
   getProjectBranches, fetchProjectBranches, switchProjectBranch, createProjectBranch, getProjectGitStatus,
-  startPhase,
+  startPhase, getLifecyclePhases, getPhaseQualityGates, getPhaseHistory, getProjectEvidence,
+  getPhaseCompletionReport,
 } from "../lib/api";
 import { useLive } from "../lib/queries";
 import { fmtTime, timeAgo } from "../lib/utils";
 import {
   AvatarGroup, Badge, Button, Card, CardHeader, CheckMark, DataTable, Drawer,
-  EmptyState, ErrorState, KV, LoadingState, PageHeader, ProgressBar, SearchBar,
+  EmptyState, ErrorState, KV, LoadingState, Modal, PageHeader, ProgressBar, SearchBar,
   StatusBadge, Tabs,
 } from "../components/ui";
+import {
+  EvidenceViewer, PhaseTimeline, QualityGateCard, RepositoryStatusPanel, type PhaseTimelineItem,
+} from "../components/enterprise";
+import { PhaseSelector, QualityEvidencePanel } from "../components/quality";
 import { AgentCard, DecisionCard, FileList as DomainFileList, ProjectActions } from "../components/cards";
 import { ProjectPostDeploymentPanel } from "../components/postDeployment";
 import { UiReferencePanel } from "../components/uiReferences";
 import { TaskDrawer } from "../components/TaskDrawer";
 import { isProjectReadOnly } from "../utils/projectActions.js";
+import { phaseState } from "../utils/status.js";
 
 const TABS = [
   { key: "overview", label: "Overview" },
-  { key: "requirements", label: "Requirements" },
-  { key: "phases", label: "Phases" },
-  { key: "repository", label: "Repository" },
-  { key: "deployment", label: "Deployment" },
-  { key: "post-deployment", label: "Post-deployment" },
-  { key: "architecture", label: "Architecture" },
-  { key: "discussion", label: "Discussion" },
+  { key: "lifecycle", label: "Lifecycle" },
   { key: "tasks", label: "Tasks" },
   { key: "agents", label: "Agents" },
+  { key: "repository", label: "Repository" },
+  { key: "requirements", label: "Requirements" },
+  { key: "quality", label: "Quality" },
+  { key: "evidence", label: "Evidence" },
+  { key: "activity", label: "Activity" },
+  { key: "deployment", label: "Deployment" },
+  { key: "post-deployment", label: "Post-deployment" },
+  { key: "discussion", label: "Discussion" },
+  { key: "architecture", label: "Architecture" },
   { key: "api", label: "API" },
   { key: "database", label: "Database" },
   { key: "testing", label: "Testing" },
   { key: "security", label: "Security" },
   { key: "files", label: "Files" },
-  { key: "history", label: "History" },
 ];
 
 export default function ProjectDetail() {
@@ -58,18 +66,32 @@ export default function ProjectDetail() {
   const discussion = useLive(["project-discussion", id], () => getDiscussion(id).catch(() => null), 5000);
   const agents = useLive(["agents"], () => getAgents().catch(() => []), 15000);
   const github = useLive(["project-github", id], () => getProjectGitHub(id).catch(() => null), 15000);
+  const phasesCatalogQuery = useLive(["lifecycle-phases"], () => getLifecyclePhases().catch(() => []), 60000);
 
   const [tab, setTab] = useState(
     location.hash === "#discussion" ? "discussion"
-      : location.hash === "#post-deployment" ? "post-deployment" : "overview",
+      : location.hash === "#post-deployment" ? "post-deployment"
+        : location.hash === "#deployment" ? "deployment" : "overview",
   );
   const [selectedTask, setSelectedTask] = useState<any>(null);
   const [preview, setPreview] = useState<string | null>(null);
   const [phaseBusy, setPhaseBusy] = useState(false);
 
+  const rawProject: any = project.data;
+  const rawActions: string[] = rawProject?.available_actions || [];
+  const rawComplete = rawActions.find((a) => a.startsWith("phase_complete:"));
+  const completeNumForGate = rawComplete ? Number(rawComplete.split(":")[1]) : null;
+  const completeGate = useLive(
+    ["project-complete-gates", id, completeNumForGate],
+    () => (completeNumForGate ? getPhaseQualityGates(id, completeNumForGate).catch(() => null) : Promise.resolve(null)),
+    10000,
+    { enabled: completeNumForGate != null },
+  );
+
   useEffect(() => {
     if (location.hash === "#discussion") setTab("discussion");
     else if (location.hash === "#post-deployment") setTab("post-deployment");
+    else if (location.hash === "#deployment") setTab("deployment");
   }, [location.hash]);
 
   const p = project.data as any;
@@ -88,6 +110,9 @@ export default function ProjectDetail() {
   const byKind = (kind: string) => files.filter((f) => f.kind === kind);
   const stages: any[] = p.stages || [];
   const availableActions: string[] = p.available_actions || [];
+  const catalogue: any[] = (phasesCatalogQuery.data as any[]) || [];
+  const activePhaseNumber = catalogue.find((phase) => phase.key === p.status)?.phase_number
+    || (status === "completed" ? 8 : 1);
 
   async function publish(decisionId: string, selected: string) {
     try {
@@ -157,7 +182,10 @@ export default function ProjectDetail() {
             </Button>
           ) : null}
           {completePhaseNum != null ? (
-            <Button size="sm" variant="outline" loading={phaseBusy} onClick={() => runPhase("complete", completePhaseNum)}>
+            <Button size="sm" variant="outline" loading={phaseBusy}
+              disabled={phaseBusy || completeGate.data?.ok === false}
+              title={completeGate.data?.ok === false ? "Mandatory quality gates have failed; completion is blocked" : undefined}
+              onClick={() => runPhase("complete", completePhaseNum)}>
               <CheckCircle2 size={13} /> Complete phase {completePhaseNum}
             </Button>
           ) : null}
@@ -343,44 +371,18 @@ export default function ProjectDetail() {
         </>
       ) : null}
 
-      {tab === "phases" ? (
-        <Card>
-          <CardHeader eyebrow="Plan" title="Phase progress" subtitle="Major phases run only when you start them explicitly. Completing a phase never starts the next one." />
-          <div className="divide-y divide-line">
-            {(p.phases || []).length ? (p.phases || []).map((ph: any) => (
-              <div key={ph.id || ph.phase_number} className="p-4">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <strong className="text-[12.5px]">Phase {ph.phase_number} · {ph.name}</strong>
-                    <p className="mt-0.5 text-[11px] text-muted">{ph.description || "No description"}</p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <StatusBadge status={ph.status || "planned"} />
-                    <span className="font-mono text-[11px] text-faint">{ph.progress_pct || 0}%</span>
-                  </div>
-                </div>
-                <div className="mt-3"><ProgressBar value={ph.progress_pct || 0} /></div>
-                <div className="mt-3 grid gap-4 sm:grid-cols-2">
-                  <div>
-                    <div className="eyebrow mb-1.5">Requirements</div>
-                    {(ph.requirements || []).length
-                      ? <ul className="m-0 list-disc space-y-0.5 pl-4 text-[11px] text-muted">{ph.requirements.slice(0, 8).map((r: string, i: number) => <li key={i}>{r}</li>)}</ul>
-                      : <div className="text-[11px] text-faint">No extracted requirements</div>}
-                  </div>
-                  <div>
-                    <div className="eyebrow mb-1.5">Acceptance criteria</div>
-                    {(ph.acceptance_criteria || []).length
-                      ? <ul className="m-0 list-disc space-y-0.5 pl-4 text-[11px] text-muted">{ph.acceptance_criteria.slice(0, 8).map((r: string, i: number) => <li key={i}>{r}</li>)}</ul>
-                      : <div className="text-[11px] text-faint">No extracted acceptance criteria</div>}
-                  </div>
-                </div>
-                <div className="mt-2 font-mono text-[10px] text-faint">
-                  started {fmtTime(ph.started_at)} · completed {fmtTime(ph.completed_at)}
-                </div>
-              </div>
-            )) : <EmptyState title="No phases started yet" hint="Use Start phase in the header to begin phase 1. Nothing runs automatically." />}
-          </div>
-        </Card>
+      {tab === "lifecycle" ? (
+        <ProjectLifecyclePanel projectId={id} project={p} tasks={tasks.data || []} agents={agentList}
+          catalogue={catalogue}
+          onChanged={() => { project.refetch(); tasks.refetch(); deliverables.refetch(); activity.refetch(); }} />
+      ) : null}
+
+      {tab === "quality" ? (
+        <ProjectQualityPanel projectId={id} catalogue={catalogue} activePhase={activePhaseNumber} />
+      ) : null}
+
+      {tab === "evidence" ? (
+        <ProjectEvidencePanel projectId={id} catalogue={catalogue} />
       ) : null}
 
       {tab === "repository" ? (
@@ -430,7 +432,12 @@ export default function ProjectDetail() {
         </div>
       ) : null}
 
-      {tab === "repository" ? <BranchPanel projectId={id} onChanged={() => { project.refetch(); github.refetch(); }} /> : null}
+      {tab === "repository" ? (
+        <div className="space-y-4">
+          <ProjectRepositoryPanel projectId={id} catalogue={catalogue} activePhase={activePhaseNumber} />
+          <BranchPanel projectId={id} onChanged={() => { project.refetch(); github.refetch(); }} />
+        </div>
+      ) : null}
 
       {tab === "deployment" ? <DeploymentPanel projectId={id} /> : null}
 
@@ -510,7 +517,7 @@ export default function ProjectDetail() {
         </div>
       ) : null}
 
-      {tab === "history" ? (
+      {tab === "activity" ? (
         <div className="grid gap-4 lg:grid-cols-2">
           <Card>
             <CardHeader eyebrow="Executions" title="Task history" />
@@ -535,7 +542,8 @@ export default function ProjectDetail() {
         </div>
       ) : null}
 
-      {selectedTask ? <TaskDrawer taskId={selectedTask.id} onClose={() => setSelectedTask(null)} /> : null}
+      {selectedTask ? <TaskDrawer taskId={selectedTask.id} onClose={() => setSelectedTask(null)}
+        onChanged={() => { tasks.refetch(); activity.refetch(); project.refetch(); }} /> : null}
       {preview ? <PreviewDrawer projectId={id} path={preview} onClose={() => setPreview(null)} /> : null}
     </div>
   );
@@ -852,6 +860,308 @@ function DeploymentPanel({ projectId }: { projectId: string }) {
         </Drawer>
       ) : null}
     </div>
+  );
+}
+
+/* ------------------------------------------------- project lifecycle / quality */
+function ProjectLifecyclePanel({ projectId, project, tasks, agents, catalogue, onChanged }: {
+  projectId: string; project: any; tasks: any[]; agents: any[]; catalogue: any[]; onChanged: () => void;
+}) {
+  const history = useLive(["phase-history", projectId], () => getPhaseHistory(projectId).catch(() => []), 8000);
+  const evidence = useLive(["project-evidence", projectId], () => getProjectEvidence(projectId).catch(() => []), 10000);
+  const gatesAll = useLive(
+    ["project-lifecycle-gates", projectId, catalogue.length],
+    () => Promise.all(catalogue.map((phase) => getPhaseQualityGates(projectId, phase.phase_number)
+      .then((res: any) => ({ phase_number: phase.phase_number, ...res }))
+      .catch(() => null))),
+    15000,
+    { enabled: catalogue.length > 0 },
+  );
+  const [busy, setBusy] = useState(false);
+  const [confirmComplete, setConfirmComplete] = useState<any>(null);
+  const [detailKey, setDetailKey] = useState<string | null>(null);
+
+  if (!catalogue.length) {
+    return (
+      <Card>
+        <CardHeader eyebrow="Lifecycle" title="Eight-phase lifecycle" />
+        <div className="p-4">
+          <EmptyState title="Lifecycle catalogue unavailable" hint="The backend phase catalogue could not be loaded." />
+        </div>
+      </Card>
+    );
+  }
+
+  const availableActions: string[] = project.available_actions || [];
+  const phaseHistory: any[] = Array.isArray(history.data) ? history.data : [];
+  const evidenceList: any[] = Array.isArray(evidence.data) ? evidence.data : [];
+  const agentById = Object.fromEntries(agents.map((a) => [a.id, a]));
+  const gateListByPhase = new Map<number, any[]>();
+  for (const row of (gatesAll.data || []) as any[]) {
+    if (row) gateListByPhase.set(row.phase_number, row.gates || []);
+  }
+  const phaseRowByNumber = new Map<number, any>();
+  for (const row of project.phases || []) phaseRowByNumber.set(row.phase_number, row);
+  const activeKey = catalogue.find((phase) => phase.key === project.status)?.key || null;
+  const selectedPhase = catalogue.find((phase) => phase.key === detailKey) || null;
+
+  function startActionFor(phaseNumber: number, key: string) {
+    return availableActions.includes(`phase_start:${phaseNumber}:${key}`);
+  }
+  function completeActionFor(phaseNumber: number, key: string) {
+    return availableActions.includes(`phase_complete:${phaseNumber}:${key}`);
+  }
+  async function runPhase(action: "start" | "complete", phaseNumber: number) {
+    setBusy(true);
+    try {
+      if (action === "start") {
+        const result: any = await startPhase(projectId, phaseNumber);
+        toast.success(`Phase ${phaseNumber} started at ${String(result.commit_sha || "").slice(0, 7)}`);
+      } else {
+        await completePhase(projectId, phaseNumber);
+        toast.success(`Phase ${phaseNumber} completed. Start the next phase explicitly when ready.`);
+      }
+      history.refetch(); evidence.refetch(); gatesAll.refetch(); onChanged();
+    } catch (error: any) {
+      toast.error(error.message || "Phase action failed");
+    } finally { setBusy(false); }
+  }
+
+  const items: PhaseTimelineItem[] = catalogue.map((phase) => {
+    const phaseTasks = tasks.filter((t) => t.phase === phase.key);
+    const phaseRow = phaseRowByNumber.get(phase.phase_number);
+    const gates = gateListByPhase.get(phase.phase_number);
+    const failed = (gates || []).filter((g) => g.status === "fail" && g.applicable !== false).map((g) => g.key);
+    const phaseEvidence = evidenceList.filter((row) => row.phase_number === phase.phase_number);
+    const state = phaseState({ phaseKey: phase.key, phaseNumber: phase.phase_number, project, history: phaseHistory });
+    const startEvents = phaseHistory.filter((h) => h.event_type === "phase.started" && (h.phase_key === phase.key || h.phase_number === phase.phase_number));
+    const completeEvents = phaseHistory.filter((h) => h.event_type === "phase.completed" && (h.phase_key === phase.key || h.phase_number === phase.phase_number));
+    const assignedAgents = [...new Set(phaseTasks.map((t) => agentById[t.assigned_agent_id]?.name).filter(Boolean))] as string[];
+    const canStart = startActionFor(phase.phase_number, phase.key);
+    const canComplete = completeActionFor(phase.phase_number, phase.key);
+    const blockedByGates = canComplete && gates !== undefined && failed.length > 0;
+    return {
+      phase_number: phase.phase_number,
+      key: phase.key,
+      label: phase.label,
+      description: phase.description,
+      state,
+      agents: assignedAgents.length
+        ? assignedAgents
+        : [...new Set((phase.task_templates || []).map((tpl: any) => tpl.agent).filter(Boolean))] as string[],
+      taskCount: {
+        total: phaseTasks.length,
+        completed: phaseTasks.filter((t) => t.status === "completed").length,
+        failed: phaseTasks.filter((t) => ["failed", "cancelled"].includes(t.status)).length,
+        blocked: phaseTasks.filter((t) => t.status === "blocked").length,
+      },
+      started_at: phaseRow?.started_at || startEvents[startEvents.length - 1]?.created_at || null,
+      completed_at: phaseRow?.completed_at || completeEvents[completeEvents.length - 1]?.created_at || null,
+      requirements: phaseRow?.requirements || [],
+      acceptance: phaseRow?.acceptance_criteria || [],
+      gateSummary: gates ? { ok: failed.length === 0, failed } : null,
+      evidence: phaseEvidence.length ? (phaseEvidence.some((row) => row.valid) ? "valid" : "invalid") : null,
+      actions: (
+        <>
+          {canStart ? (
+            <Button size="sm" variant="signal" loading={busy} onClick={() => runPhase("start", phase.phase_number)}>
+              <Play size={12} />Start phase {phase.phase_number}
+            </Button>
+          ) : null}
+          {canComplete ? (
+            <Button size="sm" variant="outline" disabled={busy || blockedByGates}
+              title={blockedByGates ? "Mandatory quality gates have failed" : undefined}
+              onClick={() => setConfirmComplete({ phase_number: phase.phase_number, key: phase.key, label: phase.label })}>
+              <CheckCircle2 size={12} />Complete phase {phase.phase_number}
+            </Button>
+          ) : null}
+          <Button size="sm" variant="ghost" onClick={() => setDetailKey(phase.key)}>
+            View details
+          </Button>
+        </>
+      ),
+    };
+  });
+
+  return (
+    <Card>
+      <CardHeader eyebrow="Manual lifecycle control" title="Eight-phase lifecycle"
+        subtitle="Phases never advance automatically. Start each phase explicitly; the backend blocks completion while mandatory quality gates fail."
+        action={<Button size="sm" variant="ghost" asChild><Link to={`/lifecycle`}>Open Lifecycle Management</Link></Button>} />
+      <PhaseTimeline items={items} activeKey={activeKey} onSelect={setDetailKey} />
+
+      {selectedPhase ? (
+        <PhaseDetailDrawer projectId={projectId} phase={selectedPhase} project={project} tasks={tasks} agents={agents}
+          gates={gateListByPhase.get(selectedPhase.phase_number) || []} evidence={evidenceList}
+          onClose={() => setDetailKey(null)} />
+      ) : null}
+
+      {confirmComplete ? (
+        <Modal title={`Complete phase ${confirmComplete.phase_number}?`} onClose={() => setConfirmComplete(null)}
+          footer={<>
+            <Button size="sm" variant="outline" onClick={() => setConfirmComplete(null)} disabled={busy}>Cancel</Button>
+            <Button size="sm" variant="signal" loading={busy}
+              onClick={async () => { const target = confirmComplete; setConfirmComplete(null); await runPhase("complete", target.phase_number); }}>
+              <CheckCircle2 size={12} />Complete phase {confirmComplete.phase_number}
+            </Button>
+          </>}>
+          <p className="m-0 text-[12px] leading-relaxed text-muted">
+            Complete <strong>{confirmComplete.label}</strong>? The backend re-checks mandatory quality gates before recording completion.
+            The next phase will not start automatically.
+          </p>
+        </Modal>
+      ) : null}
+    </Card>
+  );
+}
+
+function PhaseDetailDrawer({ projectId, phase, project, tasks, agents, gates, evidence, onClose }: {
+  projectId: string; phase: any; project: any; tasks: any[]; agents: any[];
+  gates: any[]; evidence: any[]; onClose: () => void;
+}) {
+  const report = useLive(["phase-completion-report", projectId, phase.phase_number],
+    () => getPhaseCompletionReport(projectId, phase.phase_number).catch(() => null), 15000);
+  const phaseHistory = useLive(["phase-history", projectId], () => getPhaseHistory(projectId).catch(() => []), 8000);
+  const phaseRow = (project.phases || []).find((row: any) => row.phase_number === phase.phase_number) || {};
+  const phaseTasks = tasks.filter((t) => t.phase === phase.key);
+  const phaseEvidence = evidence.filter((row) => row.phase_number === phase.phase_number);
+  const agentById = Object.fromEntries(agents.map((a) => [a.id, a]));
+  const state = phaseState({ phaseKey: phase.key, phaseNumber: phase.phase_number, project, history: phaseHistory.data || [] });
+  const reportData: any = report.data;
+  return (
+    <Drawer title={`Phase ${phase.phase_number} · ${phase.label}`}
+      subtitle={<span className="flex flex-wrap items-center gap-2"><StatusBadge status={state} />{phase.key ? <Badge>{phase.key}</Badge> : null}</span>}
+      onClose={onClose} width="720px">
+      <div className="space-y-5">
+        {phase.description ? <p className="m-0 text-[11.5px] leading-relaxed text-muted">{phase.description}</p> : null}
+        <KV columns={2} rows={[
+          ["Started", fmtTime(phaseRow.started_at)],
+          ["Completed", fmtTime(phaseRow.completed_at)],
+          ["Progress", `${phaseRow.progress_pct ?? 0}%`],
+          ["Tasks", `${phaseTasks.filter((t) => t.status === "completed").length}/${phaseTasks.length} completed`],
+          ["Assigned agents", phaseTasks.length
+            ? [...new Set(phaseTasks.map((t) => agentById[t.assigned_agent_id]?.name).filter(Boolean))].join(", ") || "—"
+            : "—"],
+        ]} />
+        <div>
+          <div className="eyebrow mb-1.5">Related tasks</div>
+          {phaseTasks.length ? (
+            <div className="divide-y divide-line border border-line">
+              {phaseTasks.map((t) => (
+                <div key={t.id} className="flex flex-wrap items-center gap-2 px-2.5 py-2">
+                  <span className="font-mono text-[10px] text-faint">{t.task_key}</span>
+                  <span className="min-w-0 flex-1 truncate text-[11px]">{t.title}</span>
+                  <span className="text-[10px] text-muted">{agentById[t.assigned_agent_id]?.name || "Unassigned"}</span>
+                  <StatusBadge status={t.status} />
+                </div>
+              ))}
+            </div>
+          ) : <span className="text-[11px] text-faint">No tasks created for this phase yet.</span>}
+        </div>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div>
+            <div className="eyebrow mb-1.5">Requirements</div>
+            {(phaseRow.requirements || []).length
+              ? <ul className="m-0 list-disc space-y-0.5 pl-4 text-[11px] text-muted">{phaseRow.requirements.slice(0, 12).map((r: string, i: number) => <li key={i}>{r}</li>)}</ul>
+              : <span className="text-[11px] text-faint">No extracted requirements.</span>}
+          </div>
+          <div>
+            <div className="eyebrow mb-1.5">Required deliverables</div>
+            {(phase.required_deliverables || []).length
+              ? <ul className="m-0 list-disc space-y-0.5 pl-4 text-[11px] text-muted">{phase.required_deliverables.slice(0, 10).map((r: string, i: number) => <li key={i}>{r}</li>)}</ul>
+              : <span className="text-[11px] text-faint">No required deliverables listed.</span>}
+          </div>
+        </div>
+        <div>
+          <div className="eyebrow mb-2">Quality gate results</div>
+          {gates.length ? (
+            <div className="grid gap-3">
+              {gates.map((gate) => <QualityGateCard key={gate.key} gate={gate} />)}
+            </div>
+          ) : <span className="text-[11px] text-faint">No quality gate results reported for this phase.</span>}
+        </div>
+        <div>
+          <div className="eyebrow mb-2">Completion evidence ({phaseEvidence.length})</div>
+          <EvidenceViewer records={phaseEvidence} />
+        </div>
+        <div>
+          <div className="eyebrow mb-2">Completion report</div>
+          {report.isLoading && !reportData ? <LoadingState rows={3} /> : null}
+          {reportData ? (
+            <pre className="doc-view max-h-[240px]">{JSON.stringify(reportData, null, 2)}</pre>
+          ) : !report.isLoading ? <span className="text-[11px] text-faint">No completion report reported yet.</span> : null}
+        </div>
+      </div>
+    </Drawer>
+  );
+}
+
+function ProjectQualityPanel({ projectId, catalogue, activePhase }: {
+  projectId: string; catalogue: any[]; activePhase: number;
+}) {
+  const [phase, setPhase] = useState<number>(activePhase);
+  useEffect(() => { setPhase(activePhase); }, [activePhase]);
+  return (
+    <div className="space-y-4">
+      <Card>
+        <div className="flex flex-wrap items-center justify-between gap-3 p-4">
+          <div>
+            <div className="eyebrow">Quality gates</div>
+            <p className="m-0 mt-1 text-[11px] text-muted">Select a phase to inspect backend-computed quality gates and evidence.</p>
+          </div>
+          <PhaseSelector phases={catalogue} value={phase} onChange={setPhase} />
+        </div>
+      </Card>
+      <QualityEvidencePanel projectId={projectId} phaseNumber={phase} />
+    </div>
+  );
+}
+
+function ProjectEvidencePanel({ projectId, catalogue }: { projectId: string; catalogue: any[] }) {
+  const evidence = useLive(["project-evidence", projectId], () => getProjectEvidence(projectId).catch(() => []), 10000);
+  const [phase, setPhase] = useState<number | "all">("all");
+  const records: any[] = Array.isArray(evidence.data) ? evidence.data : [];
+  const filtered = phase === "all" ? records : records.filter((row) => row.phase_number === phase);
+  return (
+    <Card>
+      <CardHeader eyebrow="Quality evidence" title={`Completion evidence (${filtered.length})`}
+        subtitle="Recorded evidence with reviewer identity, execution references, commit SHA and verification levels."
+        action={<select value={phase} onChange={(event) => setPhase(event.target.value === "all" ? "all" : Number(event.target.value))}
+          aria-label="Filter evidence by phase" className="h-8 border border-line-strong bg-surface px-2 text-[11.5px]">
+          <option value="all">All phases</option>
+          {(catalogue.length ? catalogue : Array.from({ length: 8 }, (_, i) => ({ phase_number: i + 1, label: `Phase ${i + 1}` }))).map((item: any) => (
+            <option key={item.phase_number} value={item.phase_number}>Phase {item.phase_number} · {item.label}</option>
+          ))}
+        </select>} />
+      <div className="p-4">
+        {evidence.isLoading && !evidence.data ? <LoadingState rows={4} /> : null}
+        {evidence.error && !evidence.data ? <ErrorState message={(evidence.error as Error).message} onRetry={() => evidence.refetch()} /> : null}
+        {evidence.data ? <EvidenceViewer records={filtered} /> : null}
+      </div>
+    </Card>
+  );
+}
+
+function ProjectRepositoryPanel({ projectId, catalogue, activePhase }: {
+  projectId: string; catalogue: any[]; activePhase: number;
+}) {
+  const [phase, setPhase] = useState<number>(activePhase);
+  useEffect(() => { setPhase(activePhase); }, [activePhase]);
+  const verification = useLive(
+    ["project-repository-verification", projectId, phase],
+    () => getRepositoryVerification(projectId, phase).catch((err: any) => { throw err; }),
+    12000,
+  );
+  return (
+    <Card>
+      <CardHeader eyebrow="Phase 7 + 7.1" title="Repository verification"
+        subtitle="Read-only verification of repository identity, pinned commit, Git changes, deliverables and requirement traceability."
+        action={<PhaseSelector phases={catalogue} value={phase} onChange={setPhase} />} />
+      <div className="p-4">
+        <RepositoryStatusPanel snapshot={verification.data} loading={verification.isLoading}
+          error={(verification.error as Error)?.message} onRetry={() => verification.refetch()} />
+      </div>
+    </Card>
   );
 }
 

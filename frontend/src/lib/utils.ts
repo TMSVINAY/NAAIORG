@@ -36,14 +36,17 @@ export type Tone = "ok" | "danger" | "info" | "warn" | "neutral" | "accent";
 
 export function statusTone(status?: string | null): Tone {
   const s = String(status || "").toLowerCase();
-  if (["completed", "succeeded", "approved", "done", "ok", "accepted", "active", "ready", "healthy", "granted", "resolved", "closed", "reviewed", "clear"].includes(s)) return "ok";
-  if (["failed", "cancelled", "rejected", "error", "blocked", "critical", "superseded", "degraded", "issues_open"].includes(s)) return "danger";
-  if (["in_progress", "working", "assigned", "testing", "under_review", "running", "open", "analysing", "under_testing", "ready_for_review", "reopened", "changes_in_progress"].includes(s)) return "info";
-  if (["pending", "backlog", "paused", "draft", "proposed", "escalated", "awaiting_requirements", "attention", "warn"].includes(s)) return "warn";
+  if (["completed", "succeeded", "approved", "done", "ok", "accepted", "active", "ready", "healthy", "granted", "resolved", "closed", "reviewed", "clear", "verified", "pass", "passed", "clean"].includes(s)) return "ok";
+  if (["failed", "cancelled", "rejected", "error", "blocked", "critical", "superseded", "degraded", "issues_open", "fail", "denied", "violation"].includes(s)) return "danger";
+  if (["in_progress", "working", "assigned", "testing", "under_review", "running", "open", "analysing", "under_testing", "ready_for_review", "reopened", "changes_in_progress", "queued", "dispatching", "waiting", "planning", "configured", "stored"].includes(s)) return "info";
+  if (["pending", "backlog", "paused", "draft", "proposed", "escalated", "awaiting_requirements", "attention", "warn", "stale", "no_lease", "no_lesse", "missing", "not_writable", "expired_or_released", "never"].includes(s)) return "warn";
   return "neutral";
 }
 
 const LABELS: Record<string, string> = {
+  not_applicable: "Not applicable",
+  verified: "Verified",
+  stale: "Stale",
   awaiting_requirements: "Awaiting requirements",
   deployment_prep: "Deployment prep",
   release_review: "Release review",

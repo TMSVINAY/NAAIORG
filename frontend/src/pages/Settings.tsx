@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
-import { Check, KeyRound, Monitor, Moon, Plus, RefreshCw, Sun, Trash2 } from "lucide-react";
+import { useState } from "react";
+import { Link } from "react-router-dom";
+import { Check, Github, Monitor, Moon, RefreshCw, Sun } from "lucide-react";
 import { toast } from "sonner";
-import { getDashboard, getMeta, regenerateAgents, listGitCredentials, createGitCredential, deleteGitCredential, testGitCredential } from "../lib/api";
+import { getDashboard, getMeta, regenerateAgents } from "../lib/api";
 import { useLive } from "../lib/queries";
 import { useTheme } from "../lib/utils";
-import { Badge, Button, Card, CardHeader, EmptyState, KV, LoadingState, PageHeader } from "../components/ui";
+import { Badge, Button, Card, CardHeader, KV, LoadingState, PageHeader } from "../components/ui";
 
 export default function Settings() {
   const meta = useLive(["meta"], getMeta, 10000);
@@ -12,38 +13,6 @@ export default function Settings() {
   const { theme, setTheme } = useTheme();
   const [regenerated, setRegenerated] = useState<any>(null);
   const [busy, setBusy] = useState(false);
-  const [creds, setCreds] = useState<any[]>([]);
-  const [credBusy, setCredBusy] = useState(false);
-  const [showForm, setShowForm] = useState(false);
-  const [form, setForm] = useState<any>({ name: "", provider: "github", auth_method: "https_token", username: "", repository_url: "", token: "", git_name: "", git_email: "", is_default: false });
-
-  async function loadCreds() {
-    try { setCreds(await listGitCredentials()); } catch (e: any) { toast.error(e.message); }
-  }
-  useEffect(() => { loadCreds(); }, []);
-
-  async function saveCred() {
-    setCredBusy(true);
-    try {
-      await createGitCredential({ ...form, project_ids: [] });
-      toast.success("Git credential saved");
-      setShowForm(false);
-      setForm({ name: "", provider: "github", auth_method: "https_token", username: "", repository_url: "", token: "", git_name: "", git_email: "", is_default: false });
-      loadCreds();
-    } catch (e: any) { toast.error(e.message); }
-    finally { setCredBusy(false); }
-  }
-
-  async function removeCred(id: string) {
-    if (!confirm("Delete this Git credential?")) return;
-    try { await deleteGitCredential(id); toast.success("Deleted"); loadCreds(); }
-    catch (e: any) { toast.error(e.message); }
-  }
-
-  async function testCred(id: string) {
-    try { const r: any = await testGitCredential(id); toast.success(`Connection: ${r.status}`); loadCreds(); }
-    catch (e: any) { toast.error(e.message); }
-  }
 
   if (meta.isLoading && !meta.data) return <LoadingState rows={6} />;
   const m: any = meta.data || {};
@@ -125,47 +94,14 @@ export default function Settings() {
       </Card>
 
       <Card>
-        <CardHeader eyebrow="Integrations" title="Git Configuration"
-          action={<Button size="sm" onClick={() => setShowForm((v) => !v)}><Plus size={12} />Add credential</Button>} />
-        <div className="space-y-3 p-4">
-          {showForm ? (
-            <div className="grid gap-2 sm:grid-cols-2">
-              <input placeholder="Name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} className="h-8 border border-line-strong bg-paper px-2 text-[11.5px]" />
-              <select value={form.provider} onChange={(e) => setForm({ ...form, provider: e.target.value })} className="h-8 border border-line-strong bg-paper px-2 text-[11.5px]">
-                <option value="github">GitHub</option>
-                <option value="gitlab">GitLab</option>
-                <option value="bitbucket">Bitbucket</option>
-                <option value="self_hosted">Self-hosted</option>
-              </select>
-              <select value={form.auth_method} onChange={(e) => setForm({ ...form, auth_method: e.target.value })} className="h-8 border border-line-strong bg-paper px-2 text-[11.5px]">
-                <option value="https_token">HTTPS token</option>
-                <option value="ssh">SSH</option>
-              </select>
-              <input placeholder="Username" value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} className="h-8 border border-line-strong bg-paper px-2 text-[11.5px]" />
-              <input placeholder="Repository URL (optional)" value={form.repository_url} onChange={(e) => setForm({ ...form, repository_url: e.target.value })} className="h-8 border border-line-strong bg-paper px-2 text-[11.5px] sm:col-span-2" />
-              <input placeholder="Personal access token" type="password" value={form.token} onChange={(e) => setForm({ ...form, token: e.target.value })} className="h-8 border border-line-strong bg-paper px-2 text-[11.5px] sm:col-span-2" />
-              <input placeholder="Git identity name" value={form.git_name} onChange={(e) => setForm({ ...form, git_name: e.target.value })} className="h-8 border border-line-strong bg-paper px-2 text-[11.5px]" />
-              <input placeholder="Git identity email" value={form.git_email} onChange={(e) => setForm({ ...form, git_email: e.target.value })} className="h-8 border border-line-strong bg-paper px-2 text-[11.5px]" />
-              <label className="flex items-center gap-2 text-[11.5px]"><input type="checkbox" checked={form.is_default} onChange={(e) => setForm({ ...form, is_default: e.target.checked })} />Default account</label>
-              <div className="sm:col-span-2">
-                <Button size="sm" loading={credBusy} onClick={saveCred}><KeyRound size={12} />Save credential</Button>
-              </div>
-            </div>
-          ) : null}
-          <div className="divide-y divide-line">
-            {creds.map((c) => (
-              <div key={c.id} className="flex flex-wrap items-center gap-2 py-2.5">
-                <div className="min-w-0 flex-1">
-                  <div className="text-[11.5px] font-medium">{c.name}</div>
-                  <div className="font-mono text-[10px] text-faint">{c.provider} · {c.auth_method} · {c.has_token ? "token set" : "no token"} · {c.connection_status || "untested"}</div>
-                </div>
-                {c.is_default ? <Badge tone="ok">default</Badge> : null}
-                <Button size="sm" onClick={() => testCred(c.id)}>Test</Button>
-                <Button size="sm" variant="danger" onClick={() => removeCred(c.id)}><Trash2 size={12} /></Button>
-              </div>
-            ))}
-            {!creds.length ? <EmptyState title="No Git credentials configured" /> : null}
+        <CardHeader eyebrow="Integrations" title="GitHub and Git configuration"
+          subtitle="Repository credentials are managed in the dedicated GitHub Integration module so secrets stay in one secure place." />
+        <div className="flex flex-wrap items-center gap-3 p-4">
+          <Github size={16} className="text-muted" />
+          <div className="min-w-0 flex-1 text-[11.5px] text-muted">
+            Configure credentials, test connections and review repository access without exposing stored tokens.
           </div>
+          <Button size="sm" asChild><Link to="/github">Open GitHub Integration</Link></Button>
         </div>
       </Card>
     </div>

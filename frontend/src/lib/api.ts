@@ -73,6 +73,11 @@ export const getMe = () => get("/api/auth/me");
 
 /* ------------------------------------------------------------- org state */
 export const getDashboard = () => get("/api/org/dashboard");
+export const getLifecyclePhases = () => get<any[]>("/api/lifecycle/phases");
+export const getExecutions = (params: Record<string, unknown> = {}) => get<any[]>(`/api/executions${qs(params)}`);
+export const getExecution = (id: string) => get(`/api/executions/${encodeURIComponent(id)}`);
+export const getPortfolioOverview = () => get("/api/portfolio/overview");
+export const getHealthDetails = () => get("/api/health/details");
 export const getHierarchy = () => get("/api/org/hierarchy");
 export const getDepartments = () => get("/api/org/departments");
 export const getExecutives = () => get("/api/org/executives");
@@ -99,6 +104,10 @@ export const getModels = () => get("/api/org/models");
 
 /* ------------------------------------------------------------ governance */
 export const getAuthorityRules = () => get("/api/governance/authority");
+export const getGovernanceState = () => get("/api/governance/state");
+export const getGovernanceBudgets = () => get("/api/governance/budgets");
+export const getGovernanceAudit = (params: Record<string, unknown> = {}) =>
+  get<any[]>(`/api/governance/audit${qs(params)}`);
 
 /* -------------------------------------------------------------- projects */
 export const getProjects = () => get<any[]>("/api/projects");
@@ -111,6 +120,14 @@ export const getProjectGitHub = (projectId: string, refresh = false) =>
 
 export const getRequirements = (projectId: string) => get(`/api/projects/${projectId}/requirements`);
 export const getRequirementCoverage = (projectId: string) => get(`/api/projects/${projectId}/requirements/coverage`);
+export const getPhaseQualityGates = (projectId: string, phaseNumber: number) =>
+  get(`/api/projects/${projectId}/phases/${phaseNumber}/quality-gates`);
+export const getPhaseCompletionReport = (projectId: string, phaseNumber: number) =>
+  get(`/api/projects/${projectId}/phases/${phaseNumber}/completion-report`);
+export const getPhaseHistory = (projectId: string) => get<any[]>(`/api/projects/${projectId}/phase-history`);
+export const getProjectEvidence = (projectId: string) => get<any[]>(`/api/projects/${projectId}/evidence`);
+export const getRepositoryVerification = (projectId: string, phaseNumber?: number) =>
+  get(`/api/projects/${projectId}/repository/verification${phaseNumber ? `?phase_number=${phaseNumber}` : ""}`);
 export const startPhase = (projectId: string, phaseNumber: number) =>
   post(`/api/projects/${projectId}/phases/${phaseNumber}/start`, {});
 export const completePhase = (projectId: string, phaseNumber: number) =>
@@ -143,6 +160,7 @@ export const getDeploymentLogs = (projectId: string, tail = 200) =>
 /* ----------------------------------------------------------------- tasks */
 export const getTasks = (params: Record<string, unknown> = {}) => get<any[]>(`/api/tasks${qs(params)}`);
 export const getTask = (id: string) => get(`/api/tasks/${id}`);
+export const patchTask = (id: string, body: unknown) => patch(`/api/tasks/${id}`, body);
 
 /* ------------------------------------------------------------- questions */
 export const getQuestions = (params: Record<string, unknown> = {}) => get<any[]>(`/api/questions${qs(params)}`);

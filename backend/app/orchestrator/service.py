@@ -1847,7 +1847,9 @@ async def _execute(task_id: str, project_id: str, agent_id: str) -> None:
         from ..observability import set_context
 
         set_context(project_id=project.id, task_id=task.id, agent_id=agent.id)
-        directory = project.workspace_path or "."
+        directory = project.workspace_path
+        if not directory:
+            directory = "."
         agent_key = agent.agent_key
         from ..org.catalog import MODEL_BY_TASK_TYPE, MODEL_TIERS
 
@@ -2163,7 +2165,10 @@ def _link_requirement_coverage(db: Session, task: Task, report, deliverable) -> 
         cov.task_id = task.id
         cov.deliverable_id = deliverable.id
         cov.status = "covered"
-        cov.evidence = (report.verification or report.summary or "")[:500]
+        files = [f for f in (list(getattr(report, "files_changed", None) or []) or list(deliverable.files_changed or [])) if f]
+        base = (report.verification or report.summary or "").strip()
+        suffix = (" | files: " + ", ".join(files[:10])) if files else ""
+        cov.evidence = (base[:500] + suffix)[:800]
         req.status = "covered"
 
 
@@ -2641,12 +2646,19 @@ async def _event_consumer() -> None:
 
 
 def _extract_usage(data: dict[str, Any]) -> tuple[Optional[int], Optional[int], Optional[float]]:
-    """Best-effort token/cost extraction across OpenCode usage payload shapes."""
+    """Best-effort token/cost extraction across OpenCode usage payload shapes.
+
+    Handles these payload shapes (OpenCode v2.x):
+    - data.usage.inputTokens / input_tokens / promptTokens / prompt_tokens etc.
+    - data.tokens.input / tokens.output (with optional data.cost / usage.cost)
+    - data.cost / totalCost / total_cost / costUsd / cost_usd
+    """
+    # Normalise to a single dict that may hold tokens and cost.
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else data
 
-    def pick(*keys: str) -> Optional[float]:
+    def pick(source: dict[str, Any], *keys: str) -> Optional[float]:
         for key in keys:
-            value = usage.get(key)
+            value = source.get(key)
             if isinstance(value, bool):
                 continue
             if isinstance(value, (int, float)):
@@ -2658,11 +2670,27 @@ def _extract_usage(data: dict[str, Any]) -> tuple[Optional[int], Optional[int], 
                         return inner
         return None
 
-    tokens_in = pick("inputTokens", "input_tokens", "promptTokens", "prompt_tokens",
-                     "tokensIn", "tokens_in")
-    tokens_out = pick("outputTokens", "output_tokens", "completionTokens",
-                      "completion_tokens", "tokensOut", "tokens_out")
-    cost = pick("cost", "totalCost", "total_cost", "costUsd", "cost_usd")
+    tokens_obj = usage.get("tokens") if isinstance(usage.get("tokens"), dict) else None
+
+    if tokens_obj is not None:
+        tokens_in = pick(tokens_obj, "input", "inputTokens", "input_tokens",
+                         "promptTokens", "prompt_tokens", "tokensIn", "tokens_in")
+        tokens_out = pick(tokens_obj, "output", "outputTokens", "output_tokens",
+                          "completionTokens", "completion_tokens", "tokensOut", "tokens_out")
+    else:
+        tokens_in = pick(usage, "inputTokens", "input_tokens", "promptTokens",
+                         "prompt_tokens", "tokensIn", "tokens_in")
+        tokens_out = pick(usage, "outputTokens", "output_tokens", "completionTokens",
+                          "completion_tokens", "tokensOut", "tokens_out")
+
+    cost = pick(usage, "cost", "totalCost", "total_cost", "costUsd", "cost_usd")
+    if cost is None and tokens_obj is not None:
+        cost = pick(tokens_obj, "cost", "totalCost", "total_cost", "costUsd", "cost_usd")
+    # Cost may sit at the top level of `data` even when tokens live under a
+    # `usage` wrapper; fall back to the original payload for it.
+    if cost is None:
+        cost = pick(data, "cost", "totalCost", "total_cost", "costUsd", "cost_usd")
+
     return (
         int(tokens_in) if tokens_in is not None else None,
         int(tokens_out) if tokens_out is not None else None,

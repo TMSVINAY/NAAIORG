@@ -1,35 +1,37 @@
 import { useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
-  Activity, AlertTriangle, ArrowUpRight, CheckCircle2, Clock, Cpu, FolderKanban,
-  Gauge, HelpCircle, Plus, RefreshCw, Users, Zap,
+  Activity, AlertTriangle, ArrowUpRight, CheckCircle2, ClipboardCheck, FolderKanban, Gavel,
+  Plus, RefreshCw, ShieldCheck, Users,
 } from "lucide-react";
 import {
-  getActivity, getDashboard, getDecisionCentre, getDecisions,
-  getDispatchMetrics, getProjects, getTasks,
+  getActivity, getAgents, getDashboard, getDecisions, getExecutions, getPortfolioOverview,
+  getProjects, getTasks,
 } from "../lib/api";
 import { useActivityStream, useLive } from "../lib/queries";
-import { timeAgo } from "../lib/utils";
+import { fmtDuration, fmtTime, statusLabel, timeAgo } from "../lib/utils";
+import { verificationPresentation } from "../utils/status.js";
 import {
   ActivityTimeline, Badge, Button, Card, CardHeader, EmptyState, ErrorState, LoadingState,
-  PageHeader, ProgressBar, Stat, StatusBadge,
+  PageHeader, ProgressBar, StatusBadge,
 } from "../components/ui";
-import { DecisionCard, QuickAction, TaskRow } from "../components/cards";
+import { AlertRow, MetricCard } from "../components/enterprise";
+import { DecisionCard, TaskRow } from "../components/cards";
 
-function latency(ms?: number | null) {
-  if (ms === null || ms === undefined) return "—";
-  return ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`;
-}
+const TERMINAL = ["completed", "failed", "cancelled"];
+const ACTIVE_TASK = ["in_progress", "under_review", "testing"];
+const PENDING_TASK = ["backlog", "assigned"];
 
 export default function Dashboard() {
   const nav = useNavigate();
   const dash = useLive(["dashboard"], getDashboard, 6000);
   const projects = useLive(["projects"], getProjects, 8000);
-  const activity = useLive(["activity", 30], () => getActivity({ limit: 30 }), 6000);
-  const blocked = useLive(["tasks", "blocked"], () => getTasks({ status: "blocked" }).catch(() => []), 8000);
+  const tasks = useLive(["tasks", "dashboard"], () => getTasks().catch(() => []), 8000);
+  const executions = useLive(["executions", "dashboard"], () => getExecutions({ limit: 60 }).catch(() => []), 6000);
+  const overview = useLive(["portfolio-overview"], () => getPortfolioOverview().catch(() => null), 15000);
+  const agents = useLive(["agents", "dashboard"], () => getAgents().catch(() => []), 12000);
   const decisions = useLive(["decisions", 6], () => getDecisions({ limit: 6 }).catch(() => []), 10000);
-  const centre = useLive(["decision-centre", {}], () => getDecisionCentre().catch(() => null), 10000);
-  const metrics = useLive(["dispatch-metrics", 24], () => getDispatchMetrics(24).catch(() => null), 15000);
+  const activity = useLive(["activity", 40], () => getActivity({ limit: 40 }).catch(() => []), 6000);
   const [live, setLive] = useState<any[]>([]);
 
   useActivityStream((event) => {
@@ -40,16 +42,36 @@ export default function Dashboard() {
     });
   });
 
-  const d = dash.data || {};
-  const pj: any[] = projects.data || [];
-  const active = pj.filter((p) => !["completed", "failed", "cancelled"].includes(p.effective_status || p.status) && !p.paused);
-  const completed = pj.filter((p) => (p.effective_status || p.status) === "completed");
-  const agents = d.agents_by_status || {};
-  const counts = centre.data?.counts || {};
-  const m = metrics.data || {};
+  const d: any = (dash.data && typeof dash.data === "object" && !Array.isArray(dash.data)) ? dash.data : {};
+  const pj: any[] = Array.isArray(projects.data) ? projects.data : [];
+  const taskRows: any[] = Array.isArray(tasks.data) ? tasks.data : [];
+  const execRows: any[] = Array.isArray(executions.data) ? executions.data : [];
+  const agentRows: any[] = Array.isArray(agents.data) ? agents.data : [];
+  const overviewData: any = (overview.data && typeof overview.data === "object" && !Array.isArray(overview.data)) ? overview.data : {};
+  const overviewProjects: Record<string, any> = overviewData.projects || {};
+
+  const activeProjects = pj.filter((p) => !TERMINAL.includes(p.effective_status || p.status) && !p.paused);
+  const completedProjects = pj.filter((p) => (p.effective_status || p.status) === "completed");
+  const blockedProjects = pj.filter((p) => p.paused || ["paused", "failed"].includes(p.effective_status || p.status));
+  const activeTasks = taskRows.filter((t) => ACTIVE_TASK.includes(t.status));
+  const pendingTasks = taskRows.filter((t) => PENDING_TASK.includes(t.status));
+  const failedTasks = taskRows.filter((t) => ["failed", "cancelled"].includes(t.status));
+  const blockedTasks = taskRows.filter((t) => t.status === "blocked");
+  const runningExecutions = execRows.filter((row) => ["dispatching", "running", "waiting"].includes(row.state || row.status));
+  const recentExecutions = execRows.slice(0, 6);
+  const agentsByStatus = d.agents_by_status || {};
+  const runningAgents = agentsByStatus.working ?? d.active_agents ?? agentRows.filter((a) => a.status === "working").length;
+  const idleAgents = agentsByStatus.idle ?? agentRows.filter((a) => a.status === "idle").length;
+  const blockedAgents = d.blocked_agents ?? agentsByStatus.blocked ?? 0;
+
+  const qualityAlerts = Object.entries(overviewProjects)
+    .filter(([, value]) => (value.failed_gates || []).length > 0);
+  const repoAlerts = Object.entries(overviewProjects)
+    .filter(([, value]) => ["failed", "blocked", "stale"].includes(String(value.repository_status)));
+  const totalAlerts = qualityAlerts.length + repoAlerts.length;
 
   const feed = useMemo(() => {
-    const merged = [...live, ...(activity.data || [])];
+    const merged = [...live, ...(Array.isArray(activity.data) ? activity.data : [])];
     const seen = new Set<string>();
     return merged.filter((event) => {
       const key = String(event.id ?? event.seq ?? `${event.type}-${event.created_at}`);
@@ -59,130 +81,134 @@ export default function Dashboard() {
     }).slice(0, 14);
   }, [live, activity.data]);
 
-  if (dash.isLoading && !dash.data) return <LoadingState rows={10} label="Loading organisation state" />;
+  const activeAgentsList = useMemo(() => {
+    return [...agentRows]
+      .sort((a, b) => {
+        const workingDiff = Number(b.status === "working") - Number(a.status === "working");
+        if (workingDiff) return workingDiff;
+        return (b.last_activity_at || 0) - (a.last_activity_at || 0);
+      })
+      .slice(0, 6);
+  }, [agentRows]);
 
-  const health = (d.blocked_agents ?? 0) > 0 || (blocked.data || []).length > 0
+  const health = totalAlerts > 0 || blockedTasks.length > 0 || blockedProjects.length > 0
     ? "Attention needed"
-    : (counts.escalated || 0) > 0 ? "Awaiting decisions" : "Healthy";
-  const healthTone = health === "Healthy" ? "ok" : health === "Attention needed" ? "danger" : "warn";
+    : runningExecutions.length > 0 ? "Executing" : "Healthy";
+
+  if (dash.isLoading && !dash.data) return <LoadingState rows={10} label="Loading organisation state" />;
 
   return (
     <div className="space-y-6">
       <PageHeader
-        eyebrow="Workspace / live state"
+        eyebrow="Overview / live state"
         title="Operations overview"
-        description="The organisation's current posture — delivery pipeline, agent fleet and the decisions holding it together."
+        description="Organisation-wide delivery posture from real backend state: projects, tasks, executions, agent activity, decisions, quality gates and repository verification."
         actions={<>
-          <Button size="sm" onClick={() => { dash.refetch(); projects.refetch(); activity.refetch(); metrics.refetch(); }}>
-            <RefreshCw size={12} />Refresh
-          </Button>
+          <Button size="sm" onClick={() => {
+            dash.refetch(); projects.refetch(); tasks.refetch(); executions.refetch();
+            overview.refetch(); agents.refetch(); activity.refetch(); decisions.refetch();
+          }}><RefreshCw size={12} />Refresh</Button>
           <Button size="sm" variant="signal" onClick={() => nav("/new-project")}><Plus size={13} />New project</Button>
-        </>}
-      />
+        </>} />
 
       {dash.error ? <ErrorState message={(dash.error as Error).message} onRetry={() => dash.refetch()} /> : null}
+      {projects.error && !projects.data ? <ErrorState message={(projects.error as Error).message} onRetry={() => projects.refetch()} /> : null}
 
-      {/* Primary band */}
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
-        <Stat label="Projects" value={pj.length} icon={<FolderKanban size={14} />} onClick={() => nav("/projects")} hint={`${active.length} active · ${completed.length} shipped`} />
-        <Stat label="Agents" value={d.agents ?? 0} icon={<Users size={14} />} onClick={() => nav("/agents")} hint={`${agents.working ?? d.active_agents ?? 0} working · ${agents.idle ?? 0} idle`} />
-        <Stat label="Tasks completed" value={d.tasks_completed ?? 0} icon={<CheckCircle2 size={14} />} tone="ok" onClick={() => nav("/tasks")} hint={`${d.tasks_pending ?? 0} pending`} />
-        <Stat label="Open questions" value={d.open_questions ?? counts.pending_questions ?? 0} icon={<HelpCircle size={14} />} tone="warn" onClick={() => nav("/decisions")} hint="auto-resolved by the executive" />
-        <Stat label="Blocked agents" value={d.blocked_agents ?? agents.blocked ?? 0} icon={<AlertTriangle size={14} />} tone="danger" onClick={() => nav("/agents")} hint={`${(blocked.data || []).length} blocked tasks`} />
-      </div>
-
-      <div className="grid gap-4 xl:grid-cols-[1.45fr_1fr]">
-        {/* Live activity */}
-        <Card>
-          <CardHeader eyebrow="Telemetry" title="Live agent activity"
-            subtitle="Server-sent events merged with the persisted activity log."
-            action={<Badge tone="ok" dot>streaming</Badge>} />
-          <div className="p-4">
-            <ActivityTimeline items={feed} />
-          </div>
-        </Card>
-
-        <div className="grid gap-4">
-          <Card>
-            <CardHeader eyebrow="Posture" title="Organisation health"
-              action={<StatusBadge status={healthTone === "ok" ? "healthy" : healthTone === "danger" ? "attention" : "pending"} label={health} />} />
-            <div className="divide-y divide-line">
-              {[
-                ["Working agents", agents.working ?? d.active_agents ?? 0],
-                ["Idle agents", agents.idle ?? 0],
-                ["Blocked tasks", (blocked.data || []).length],
-                ["Failed tasks", d.tasks_failed ?? 0],
-                ["Overall progress", `${d.overall_progress_pct ?? 0}%`],
-              ].map(([label, value]) => (
-                <div key={String(label)} className="flex items-center justify-between px-4 py-2.5">
-                  <span className="text-[11.5px] text-muted">{label}</span>
-                  <span className="font-mono text-[12px] tabular-nums">{value}</span>
-                </div>
-              ))}
-            </div>
-            <div className="border-t border-line px-4 py-2.5">
-              <ProgressBar value={d.overall_progress_pct ?? 0} label="portfolio" />
-            </div>
-          </Card>
-
-          <Card>
-            <CardHeader eyebrow="Executive" title="Recent decisions"
-              action={<Link to="/decisions" className="text-[10.5px] text-muted hover:text-ink">View all</Link>} />
-            <div className="px-4 py-1">
-              {(decisions.data || []).slice(0, 3).map((decision: any) => <DecisionCard key={decision.id} decision={decision} />)}
-              {!(decisions.data || []).length ? <EmptyState title="No decisions published" /> : null}
-            </div>
-          </Card>
+      {/* 1. Organization overview */}
+      <section aria-label="Organization overview" className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-[12px] font-semibold uppercase tracking-[0.08em] text-muted">Organization overview</h2>
+          <StatusBadge status={health === "Healthy" ? "healthy" : health === "Attention needed" ? "attention" : "running"} label={health} />
         </div>
-      </div>
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-8">
+          <MetricCard label="Total projects" value={pj.length} icon={<FolderKanban size={14} />}
+            hint={`${activeProjects.length} active`} onClick={() => nav("/projects")} />
+          <MetricCard label="Active projects" value={activeProjects.length} icon={<Activity size={14} />}
+            hint="not paused or terminal" onClick={() => nav("/projects")} />
+          <MetricCard label="Completed projects" value={completedProjects.length} icon={<CheckCircle2 size={14} />}
+            tone="ok" hint="delivery records closed" onClick={() => nav("/projects")} />
+          <MetricCard label="Blocked projects" value={blockedProjects.length} icon={<AlertTriangle size={14} />}
+            tone={blockedProjects.length ? "warn" : undefined} hint="paused or failed" onClick={() => nav("/projects")} />
+          <MetricCard label="Active tasks" value={activeTasks.length} icon={<ClipboardCheck size={14} />}
+            tone="info" hint="in progress, review or testing" onClick={() => nav("/tasks")} />
+          <MetricCard label="Pending tasks" value={pendingTasks.length} icon={<ClipboardCheck size={14} />}
+            hint="backlog or ready" onClick={() => nav("/tasks")} />
+          <MetricCard label="Failed tasks" value={failedTasks.length} icon={<AlertTriangle size={14} />}
+            tone={failedTasks.length ? "danger" : undefined} hint="failed or cancelled" onClick={() => nav("/tasks")} />
+          <MetricCard label="Running agents" value={runningAgents} icon={<Users size={14} />}
+            hint={`${idleAgents} idle · ${blockedAgents} blocked`} onClick={() => nav("/agents")} />
+        </div>
+      </section>
 
-      {/* Dispatcher efficiency */}
+      {/* 2. Quality and verification alerts */}
       <Card>
-        <CardHeader eyebrow="Dispatcher telemetry" title="Dispatcher performance"
-          subtitle="Queue wait, execution latency and token spend recorded per task execution over the last 24 hours."
-          action={<Badge tone={m.executions ? "info" : "neutral"}>{m.executions ?? 0} executions</Badge>} />
-        <div className="grid grid-cols-2 divide-line border-b border-line md:grid-cols-3 xl:grid-cols-6 xl:divide-x">
-          {[
-            ["Avg latency", latency(m.avg_latency_ms), <Gauge key="g" size={13} />],
-            ["P95 latency", latency(m.p95_latency_ms), <Activity key="a" size={13} />],
-            ["Avg queue wait", latency(m.avg_queue_wait_ms), <Clock key="c" size={13} />],
-            ["Tokens in / out", `${(m.tokens_in ?? 0).toLocaleString()} / ${(m.tokens_out ?? 0).toLocaleString()}`, <Cpu key="cpu" size={13} />],
-            ["Retries", m.retries ?? 0, <RefreshCw key="r" size={13} />],
-            ["429 limited", m.rate_limited_executions ?? 0, <Zap key="z" size={13} />],
-          ].map(([label, value, icon]) => (
-            <div key={String(label)} className="px-4 py-3">
-              <div className="flex items-center gap-1.5 text-faint">{icon}<span className="eyebrow">{label}</span></div>
-              <div className="mt-1.5 font-mono text-[15px] tabular-nums">{value as any}</div>
+        <CardHeader eyebrow="Alerts" title="Quality and verification alerts"
+          subtitle="Repository verification problems and failed mandatory quality gates computed by the backend."
+          action={<>
+            <Badge tone={repoAlerts.length ? "danger" : "neutral"}>repo problems {overviewData.counts?.repository_problems ?? repoAlerts.length}</Badge>
+            <Badge tone={qualityAlerts.length ? "danger" : "neutral"}>gate failures {overviewData.counts?.quality_gate_failures ?? qualityAlerts.length}</Badge>
+          </>} />
+        {overview.error && !overview.data ? (
+          <div className="p-4"><ErrorState message={(overview.error as Error).message} onRetry={() => overview.refetch()} /></div>
+        ) : !repoAlerts.length && !qualityAlerts.length ? (
+          <EmptyState icon={<ShieldCheck size={15} />} title="No blocking quality or verification alerts"
+            hint={projects.data ? "All active projects have passing gates or no active phase." : "Loading portfolio posture…"} />
+        ) : (
+          <div className="grid gap-0 lg:grid-cols-2 lg:divide-x lg:divide-line">
+            <div>
+              <div className="flex items-center justify-between border-b border-line px-4 py-2">
+                <span className="eyebrow">Repository verification problems</span>
+                <Link to="/repository-verification" className="text-[10px] text-sky hover:underline">Open</Link>
+              </div>
+              {repoAlerts.length ? repoAlerts.map(([projectId, value]) => (
+                <AlertRow key={projectId}
+                  icon={<AlertTriangle size={13} />}
+                  title={pj.find((p) => p.id === projectId)?.name || projectId}
+                  detail={`${verificationPresentation(value.repository_status).label}${(value.repository_reasons || []).length ? ` — ${(value.repository_reasons || []).slice(0, 2).join("; ")}` : ""}`}
+                  to={`/projects/${projectId}`} />
+              )) : <div className="px-4 py-4 text-[11px] text-faint">No repository verification problems reported.</div>}
             </div>
-          ))}
-        </div>
-        <div className="flex flex-wrap items-center gap-x-6 gap-y-2 px-4 py-3 text-[11px] text-muted">
-          <span>Succeeded <strong className="font-mono text-ink">{m.succeeded ?? 0}</strong></span>
-          <span>Failed <strong className="font-mono text-ink">{m.failed ?? 0}</strong></span>
-          <span>Running <strong className="font-mono text-ink">{m.running ?? 0}</strong></span>
-          <span>Spend <strong className="font-mono text-ink">${(m.cost_usd ?? 0).toFixed(4)}</strong></span>
-        </div>
+            <div>
+              <div className="flex items-center justify-between border-b border-line px-4 py-2">
+                <span className="eyebrow">Quality gate failures</span>
+                <Link to="/quality" className="text-[10px] text-sky hover:underline">Open</Link>
+              </div>
+              {qualityAlerts.length ? qualityAlerts.map(([projectId, value]) => (
+                <AlertRow key={projectId}
+                  icon={<AlertTriangle size={13} />}
+                  title={pj.find((p) => p.id === projectId)?.name || projectId}
+                  detail={`Phase ${value.phase_number ?? "—"}: ${(value.failed_gates || []).slice(0, 2).map((g: any) => g.key).join(", ")}`}
+                  to={`/projects/${projectId}`} />
+              )) : <div className="px-4 py-4 text-[11px] text-faint">No quality gate failures reported for active phases.</div>}
+            </div>
+          </div>
+        )}
       </Card>
 
-      <div className="grid gap-4 xl:grid-cols-[1.45fr_1fr]">
-        {/* Active projects */}
+      <div className="grid gap-4 xl:grid-cols-[1.35fr_1fr]">
+        {/* 3. Project activity */}
         <Card>
-          <CardHeader eyebrow="Delivery" title="Active projects"
+          <CardHeader eyebrow="Delivery" title="Project activity"
             action={<Link to="/projects" className="inline-flex items-center gap-1 text-[10.5px] text-muted hover:text-ink">All projects <ArrowUpRight size={11} /></Link>} />
-          {!active.length ? (
-            <EmptyState icon={<FolderKanban size={15} />} title="No active projects" hint="Submit a requirement to start delivery." />
+          {!pj.length ? (
+            <EmptyState icon={<FolderKanban size={15} />} title="No projects yet"
+              hint="Create a project from a repository to start delivery."
+              action={<Button size="sm" variant="signal" onClick={() => nav("/new-project")}>New project</Button>} />
           ) : (
             <div className="divide-y divide-line">
-              {active.slice(0, 6).map((p) => (
+              {(activeProjects.length ? activeProjects : pj).slice(0, 6).map((p) => (
                 <Link key={p.id} to={`/projects/${p.id}`}
                   className="grid grid-cols-[1fr_auto] items-center gap-4 px-4 py-3 hover:bg-inset/60">
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <strong className="truncate text-[12.5px] font-semibold">{p.name}</strong>
                       <span className="font-mono text-[10px] text-faint">{p.progress_pct ?? 0}%</span>
+                      {p.github_repo_owner && p.github_repo_name ? (
+                        <span className="truncate font-mono text-[9.5px] text-faint">{p.github_repo_owner}/{p.github_repo_name}</span>
+                      ) : null}
                     </div>
                     <div className="mt-0.5 truncate font-mono text-[10px] uppercase tracking-[0.08em] text-faint">
-                      {p.current_stage || p.status} · {p.tasks_completed || 0}/{p.tasks_total || 0} tasks · {timeAgo(p.updated_at)}
+                      {statusLabel(p.effective_status || p.status)} · {p.tasks_completed || 0}/{p.tasks_total || 0} tasks · {timeAgo(p.updated_at)}
                     </div>
                     <div className="mt-2 max-w-[420px]"><ProgressBar value={p.progress_pct} /></div>
                   </div>
@@ -193,21 +219,120 @@ export default function Dashboard() {
           )}
         </Card>
 
+        {/* 4. Current execution status */}
         <Card>
-          <CardHeader eyebrow="Queue" title="Blocked tasks"
-            action={<Link to="/workflow" className="text-[10.5px] text-muted hover:text-ink">Workflow</Link>} />
-          <div className="px-4 py-1">
-            {(blocked.data || []).slice(0, 6).map((task: any) => <TaskRow key={task.id} task={task} />)}
-            {!(blocked.data || []).length ? <EmptyState icon={<CheckCircle2 size={15} />} title="Nothing blocked" hint="Every queued task has what it needs." /> : null}
+          <CardHeader eyebrow={`Executions · ${runningExecutions.length} active`} title="Current execution status"
+            action={<Link to="/executions" className="text-[10.5px] text-muted hover:text-ink">All executions</Link>} />
+          <div className="p-4">
+            {executions.error ? <ErrorState message={(executions.error as Error).message} onRetry={() => executions.refetch()} /> : null}
+            {runningExecutions.length ? (
+              <div className="mb-3 divide-y divide-line border border-line">
+                {runningExecutions.slice(0, 4).map((row) => (
+                  <div key={row.id} className="flex flex-wrap items-center gap-2 px-2.5 py-2">
+                    <StatusBadge status={row.state || row.status} />
+                    <span className="font-mono text-[10px] text-faint">{row.task_key || "—"}</span>
+                    <span className="min-w-0 flex-1 truncate text-[11px]">{row.task_title || "—"}</span>
+                    <span className="text-[10px] text-muted">{row.agent_name || "—"}</span>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+            {recentExecutions.length ? (
+              <div className="divide-y divide-line border border-line">
+                {recentExecutions.map((row) => (
+                  <div key={row.id} className="flex flex-wrap items-center gap-2 px-2.5 py-2">
+                    <StatusBadge status={row.state || row.status} />
+                    <span className="min-w-0 flex-1 truncate text-[11px]">
+                      <span className="font-mono text-[9.5px] text-faint">{row.task_key || "—"}</span> {row.task_title || "—"}
+                    </span>
+                    <span className="text-[10px] text-muted">{row.agent_name || "—"}</span>
+                    <span className="font-mono text-[9.5px] text-faint">
+                      {row.duration_ms ? fmtDuration(row.duration_ms) : timeAgo(row.created_at)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : !executions.isLoading ? (
+              <EmptyState icon={<Activity size={15} />} title="No executions recorded"
+                hint="Executions appear when agents start work on tasks." />
+            ) : <LoadingState rows={3} />}
           </div>
         </Card>
       </div>
 
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <QuickAction icon={<Plus size={15} />} label="Create project" hint="requirement in, delivery out" onClick={() => nav("/new-project")} />
-        <QuickAction icon={<FolderKanban size={15} />} label="Browse projects" hint={`${pj.length} in the portfolio`} onClick={() => nav("/projects")} />
-        <QuickAction icon={<Users size={15} />} label="Agent command" hint={`${d.agents ?? 0} registered`} onClick={() => nav("/agents")} />
-        <QuickAction icon={<HelpCircle size={15} />} label="Decision centre" hint="autonomous governance" onClick={() => nav("/decisions")} />
+      <div className="grid gap-4 xl:grid-cols-[1fr_1fr]">
+        {/* 5. Agent activity */}
+        <Card>
+          <CardHeader eyebrow={`Fleet · ${agentRows.length || d.agents || 0} agents`} title="Agent activity"
+            action={<Link to="/agents" className="text-[10.5px] text-muted hover:text-ink">Agents and departments</Link>} />
+          <div className="grid grid-cols-4 divide-x divide-line border-b border-line">
+            {[
+              ["Working", runningAgents, "info"],
+              ["Idle", idleAgents, "neutral"],
+              ["Blocked", blockedAgents, "warn"],
+              ["Error", d.error_agents ?? agentsByStatus.error ?? 0, "danger"],
+            ].map(([label, value, tone]) => (
+              <div key={String(label)} className="px-3 py-2.5">
+                <div className="eyebrow">{label}</div>
+                <div className="mt-1 font-mono text-[18px] leading-none">{value as number}</div>
+                <div className="mt-1 text-[9.5px] text-faint">{tone as string}</div>
+              </div>
+            ))}
+          </div>
+          <div className="divide-y divide-line">
+            {activeAgentsList.length ? activeAgentsList.map((agent) => (
+              <div key={agent.id} className="flex flex-wrap items-center gap-2 px-4 py-2.5">
+                <StatusBadge status={agent.status} />
+                <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium">{agent.name}</span>
+                <span className="hidden text-[10px] text-muted sm:block">{agent.designation || agent.agent_key}</span>
+                <span className="font-mono text-[9.5px] text-faint">{agent.current_task_key || timeAgo(agent.last_activity_at)}</span>
+              </div>
+            )) : <EmptyState icon={<Users size={15} />} title="No agent activity recorded" />}
+          </div>
+        </Card>
+
+        {/* 6. Recent decisions */}
+        <Card>
+          <CardHeader eyebrow="Autonomous governance" title="Recent decisions"
+            action={<Link to="/decisions" className="text-[10.5px] text-muted hover:text-ink">Decision history</Link>} />
+          <div className="px-4 py-1">
+            {(Array.isArray(decisions.data) ? decisions.data : []).slice(0, 5).map((decision: any) => (
+              <DecisionCard key={decision.id} decision={decision} />
+            ))}
+            {!(Array.isArray(decisions.data) ? decisions.data : []).length ? (
+              <EmptyState icon={<Gavel size={15} />} title="No decisions published" />
+            ) : null}
+          </div>
+        </Card>
+      </div>
+
+      <div className="grid gap-4 xl:grid-cols-[1.35fr_1fr]">
+        {/* 7. Recent system events */}
+        <Card>
+          <CardHeader eyebrow="Telemetry" title="Recent system events"
+            subtitle="Server-sent events merged with the persisted activity log."
+            action={<Badge tone="ok" dot>streaming</Badge>} />
+          <div className="p-4">
+            <ActivityTimeline items={feed} />
+          </div>
+        </Card>
+
+        <Card>
+          <CardHeader eyebrow={`Blocked · ${blockedTasks.length}`} title="Blocked tasks"
+            action={<Link to="/tasks" className="text-[10.5px] text-muted hover:text-ink">Task Board</Link>} />
+          <div className="px-4 py-1">
+            {blockedTasks.slice(0, 6).map((task) => (
+              <TaskRow key={task.id} task={task} onOpen={() => nav("/tasks")} />
+            ))}
+            {!blockedTasks.length ? (
+              <EmptyState icon={<CheckCircle2 size={15} />} title="Nothing blocked"
+                hint="Every queued task has what it needs." />
+            ) : null}
+          </div>
+          <div className="border-t border-line px-4 py-2.5 text-[10.5px] text-faint">
+            {fmtTime(Date.now())} · live dashboard state
+          </div>
+        </Card>
       </div>
     </div>
   );

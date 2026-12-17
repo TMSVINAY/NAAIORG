@@ -90,6 +90,10 @@ def public(row: Decision) -> dict[str, Any]:
         "source_task_id": row.source_task_id,
         "authority_level": row.authority_level,
         "decision_level": row.decision_level,
+        "phase": row.phase,
+        "confidence": row.confidence,
+        "impact": row.impact,
+        "result": row.result,
         "selected_decision": row.selected_decision,
         "rationale": row.rationale,
         "alternatives": row.alternatives or [],
@@ -227,10 +231,13 @@ def create_proposal(
     body: str = "",
     kind: str = "technical",
     project_id: Optional[str] = None,
+    phase: Optional[str] = None,
     requested_by_agent_id: Optional[str] = None,
     source_question_id: Optional[str] = None,
     source_task_id: Optional[str] = None,
     supersedes_id: Optional[str] = None,
+    confidence: Optional[str] = None,
+    impact: Optional[str] = None,
     actor_type: str = "agent",
     actor_id: str = "system",
 ) -> Decision:
@@ -256,6 +263,11 @@ def create_proposal(
         or 0
     ) + 1
     authority = authority_for(db, kind)
+    # Derive phase from the source task when not explicitly provided.
+    if phase is None and source_task_id:
+        task = db.get(Task, source_task_id)
+        if task is not None:
+            phase = task.phase
     row = Decision(
         id=new_id("dec"),
         project_id=project_id,
@@ -270,6 +282,9 @@ def create_proposal(
         authority_level=actor_type if actor_type in ("agent", "human") else "agent",
         decision_level=authority["decision_level"],
         supersedes_id=supersedes_id,
+        phase=phase,
+        confidence=confidence,
+        impact=impact,
     )
     db.add(row)
     db.commit()
@@ -309,6 +324,9 @@ def resolve_decision(
     instructions: str = "",
     status: str = "accepted",
     authority_level: Optional[str] = None,
+    confidence: Optional[str] = None,
+    impact: Optional[str] = None,
+    result: Optional[str] = None,
 ) -> Decision:
     """Publish a final decision and, where applicable, answer the asking agent."""
     if status not in ("accepted", "rejected"):
@@ -343,6 +361,12 @@ def resolve_decision(
     row.alternatives = list(alternatives or [])
     row.risk_assessment = dict(risk_assessment or {})
     row.instructions = instructions
+    if confidence is not None:
+        row.confidence = confidence
+    if impact is not None:
+        row.impact = impact
+    if result is not None:
+        row.result = result
     row.status = status
     row.decision_level = authority["decision_level"]
     if authority_level:
@@ -465,6 +489,9 @@ def auto_resolve_question(
                 risk_assessment={"level": "medium", "basis": "escalated in-scope decision"},
                 instructions="Proceed, document the decision, and continue the task.",
                 authority_level="ai_executive" if decided_by == "cto" else "deputy_fallback",
+                confidence="medium",
+                impact="low",
+                result="resolved",
             )
         return existing
 
@@ -485,8 +512,11 @@ def auto_resolve_question(
             source_task_id=q.task_id,
             actor_type="agent",
             actor_id=actor_id,
+            confidence="low",
+            impact="high",
         )
         proposal.decision_level = "cto_review"
+        proposal.result = "escalated"
         proposal.authority_level = "protected"
         proposal.risk_assessment = {
             "level": "high",
@@ -572,6 +602,9 @@ def auto_resolve_question(
         risk_assessment=risk,
         instructions=instructions,
         authority_level=authority_level,
+        confidence=risk.get("confidence") if isinstance(risk, dict) else None,
+        impact=risk.get("level") if isinstance(risk, dict) else None,
+        result="resolved",
     )
     return proposal
 
@@ -658,6 +691,9 @@ def escalate_stale_questions(
                 risk_assessment={"scope": "in-scope technical decision only"},
                 instructions="Proceed with the approved plan; no human action required.",
                 authority_level=fallback_level,
+                confidence="medium",
+                impact="low",
+                result="resolved",
             )
         elif owner == DECISION_MANAGER:
             # Routine question: the Decision Manager resolves within delegated policy.
@@ -673,6 +709,9 @@ def escalate_stale_questions(
                 risk_assessment={"scope": "routine in-scope decision"},
                 instructions="Proceed with the approved plan; no human action required.",
                 authority_level="deputy_fallback",
+                confidence="medium",
+                impact="low",
+                result="resolved",
             )
     return created
 

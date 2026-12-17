@@ -170,7 +170,7 @@ export default function NewProject() {
             <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
               <Link to="/projects" className="text-[11.5px] text-muted hover:text-ink">Cancel</Link>
               <Button variant="signal" onClick={submit} disabled={!canSubmit} loading={busy}>
-                Create project & start organisation
+                Create project
               </Button>
             </div>
             <p className="m-0 text-[10.5px] leading-relaxed text-faint">

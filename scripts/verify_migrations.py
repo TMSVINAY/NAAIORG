@@ -35,7 +35,7 @@ def main() -> int:
             tables = {row[0] for row in con.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
             )}
-            assert revision == "h2b3c4d5e6f7", revision
+            assert revision == "i3c4d5e6f7g8", revision
             assert {"projects", "tasks", "audit_log", "completion_evidence"} <= tables, sorted(tables)
         finally:
             con.close()
@@ -51,7 +51,7 @@ def main() -> int:
         run_alembic(db_path, "upgrade", "head")
         con = sqlite3.connect(db_path)
         try:
-            assert con.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "h2b3c4d5e6f7"
+            assert con.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "i3c4d5e6f7g8"
         finally:
             con.close()
     print("MIGRATION_CHECK_OK")

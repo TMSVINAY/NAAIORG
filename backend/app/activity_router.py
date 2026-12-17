@@ -19,12 +19,20 @@ router = APIRouter(prefix="/api", tags=["activity"])
 
 @router.get("/activity")
 def list_activity(project_id: str | None = None, agent_id: str | None = None,
-                  limit: int = 100, db: Session = Depends(get_db)):
+                  event_type: str | None = None, since: int | None = None,
+                  until: int | None = None, limit: int = 100,
+                  db: Session = Depends(get_db)):
     q = db.query(ActivityEvent)
     if project_id:
         q = q.filter(ActivityEvent.project_id == project_id)
     if agent_id:
         q = q.filter(ActivityEvent.agent_id == agent_id)
+    if event_type:
+        q = q.filter(ActivityEvent.type.like(f"%{event_type}%"))
+    if since:
+        q = q.filter(ActivityEvent.created_at >= since)
+    if until:
+        q = q.filter(ActivityEvent.created_at <= until)
     rows = q.order_by(ActivityEvent.seq.desc()).limit(max(1, min(limit, 1000))).all()
     return [_json(r) for r in rows]
 

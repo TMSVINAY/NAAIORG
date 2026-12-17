@@ -272,5 +272,65 @@ def test_human_can_configure_query_timeout(client, anon):
     assert anon.get("/api/governance/settings").status_code == 401
 
 
+def test_security_override_by_non_cto_is_refused():
+    """A non-CTO agent may not resolve a protected security decision."""
+    pid = _project()
+    with db_session() as db:
+        proposal = create_proposal(
+            db, title="Grant a security exception", kind="security",
+            project_id=pid, actor_type="agent", actor_id="backend-developer",
+        )
+        try:
+            resolve_decision(
+                db, proposal.id, decided_by="backend-developer", actor_type="agent",
+                selected_decision="Accept the finding",
+                rationale="Trying to override security.",
+            )
+            assert False, "Expected ValueError for non-CTO security resolution"
+        except ValueError as exc:
+            assert "protected" in str(exc).lower() or "cto" in str(exc).lower()
+
+
+def test_decision_record_contains_required_fields(client):
+    """Decision records must contain every field required by Phase 4."""
+    pid = _project()
+    with db_session() as db:
+        task = Task(project_id=pid, task_key="DEV-F", title="Implement", status="backlog")
+        db.add(task)
+        db.commit()
+        db.refresh(task)
+        proposal = create_proposal(
+            db, title="Choose database", kind="technical", project_id=pid,
+            phase="development", source_task_id=task.id,
+            requested_by_agent_id=_agent_key(),
+            actor_type="agent", actor_id="cto", confidence="high", impact="medium",
+        )
+        resolve_decision(
+            db, proposal.id, decided_by="cto", actor_type="agent",
+            selected_decision="SQLite for local",
+            rationale="Best fit",
+            alternatives=["Postgres"],
+            risk_assessment={"level": "low"},
+            result="resolved",
+        )
+        db.refresh(proposal)
+        # Verify all required fields are present
+        assert proposal.id is not None
+        assert proposal.project_id == pid
+        assert proposal.phase == "development"
+        assert proposal.source_task_id == task.id
+        assert proposal.requested_by_agent_id is not None
+        assert proposal.title is not None
+        assert proposal.alternatives == ["Postgres"]
+        assert proposal.selected_decision == "SQLite for local"
+        assert proposal.rationale == "Best fit"
+        assert proposal.confidence == "high"
+        assert proposal.risk_assessment == {"level": "low"}
+        assert proposal.impact == "medium"
+        assert proposal.created_at is not None
+        assert proposal.decided_at is not None
+        assert proposal.result == "resolved"
+
+
 def test_decision_log_does_not_break_audit_chain(client):
     assert client.get("/api/governance/audit/verify").json()["ok"] is True

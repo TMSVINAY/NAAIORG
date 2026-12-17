@@ -29,7 +29,17 @@ function describe(event: any) {
   if (/project\.completed/.test(type))
     return { key: `project.completed:${projectId || event.seq}`, category: "project", title: "Project completed", body: event.summary || "All phases and quality gates passed.", href };
   if (/project\.phase|stage\.advanced|phase\.completed/.test(type))
-    return { key: `project.phase:${projectId}:${event.payload?.to || event.seq}`, category: "project", title: "Phase completed", body: event.summary || "A delivery phase completed and the next phase started.", href };
+    return { key: `project.phase:${projectId}:${event.payload?.to || event.seq}`, category: "project", title: "Phase completed", body: event.summary || "A delivery phase completed; start the next phase explicitly when ready.", href };
+  if (/^task\.blocked|task_blocked/.test(type))
+    return { key: `task.blocked:${taskId || event.seq}`, category: "recovery", title: "Agent task blocked", body: event.summary || "A task is blocked and is being handled by the autonomous recovery flow.", href: projectId ? `/projects/${projectId}` : "/tasks" };
+  if (/^task\.failed/.test(type))
+    return { key: `task.failed:${taskId || event.seq}`, category: "recovery", title: "Task failed", body: event.summary || "A task failed. Review the failure and retry when ready.", href: projectId ? `/projects/${projectId}` : "/tasks" };
+  if (/^(execution|agent_execution)\.(succeeded|completed|finished)/.test(type))
+    return { key: `execution.completed:${event.payload?.execution_id || event.seq}`, category: "execution", title: "Agent execution completed", body: event.summary || "An agent finished work on its task.", href: "/executions" };
+  if (/^(repository|repo)\.verification|verification.*(fail|blocked|stale)|repository.*(fail|blocked|stale)/.test(type))
+    return { key: `repository.verification:${projectId || event.seq}`, category: "repository", title: "Repository verification problem", body: event.summary || "Repository verification reported a problem for this project.", href: projectId ? `/projects/${projectId}` : "/repository-verification" };
+  if (/^quality\.|quality_gate|gate\.(fail|failed)/.test(type))
+    return { key: `quality.gate:${projectId}:${event.payload?.gate || event.seq}`, category: "quality", title: "Quality gate failed", body: event.summary || "A mandatory quality gate failed for the active phase.", href: projectId ? `/projects/${projectId}` : "/quality" };
   if (/recovery.*fail|recovery\.exhausted/.test(type))
     return { key: `recovery.failed:${taskId || event.seq}`, category: "recovery", title: "Autonomous recovery failed", body: event.summary || "An agent task could not be recovered automatically.", href };
   if (/deployment.*fail|deploy.*failed/.test(type))
@@ -151,7 +161,9 @@ export default function NotificationCentre() {
     return () => window.removeEventListener("orch:notify-navigate", onNavigate);
   }, [nav]);
 
-  const categories = Object.entries(preferences.categories || {});
+  const knownCategories = ["project", "recovery", "execution", "repository", "quality", "deployment", "security", "decision"];
+  const categories = [...new Set([...Object.keys(preferences.categories || {}), ...knownCategories])]
+    .map((key) => [key, preferences.categories?.[key] !== false] as [string, boolean]);
 
   return (
     <div className="space-y-6">
@@ -181,7 +193,7 @@ export default function NotificationCentre() {
           <div className="flex flex-wrap gap-x-5 gap-y-2">
             {categories.map(([key, on]) => (
               <label key={key} className="flex cursor-pointer items-center gap-2 text-[11.5px] capitalize">
-                <input type="checkbox" checked={on !== false}
+                <input type="checkbox" checked={on}
                   onChange={() => savePreferences({ categories: { ...preferences.categories, [key]: !on } })} />
                 {key}
               </label>

@@ -579,20 +579,54 @@ def add_project_evidence(project_id: str, payload: EvidenceRequest, request: Req
         if payload.phase_number < 1 or payload.phase_number > len(STAGES):
             raise HTTPException(400, f"phase_number must be 1..{len(STAGES)}")
         phase_key = STAGES[payload.phase_number - 1].key
-    from ..evidence import evidence_public, record_evidence
+    from ..evidence import evidence_public, record_evidence, validate_evidence_context
+    from ..quality import implementer_keys
+    from ..repository import (
+        record_repository_audit,
+        repository_context,
+        validate_evidence_repository,
+    )
 
     principal = getattr(request.state, "principal", None)
+    implementers = implementer_keys(db, project.id, phase_key) if phase_key else None
+    repository_errors = validate_evidence_repository(db, project, payload.payload)
+    repo_state = repository_context(db, project)
+    trusted_identity = None
+    if principal is not None:
+        trusted_identity = {
+            "kind": principal.kind, "id": principal.id, "email": principal.email,
+            "agent_key": principal.agent_key, "agent_id": principal.agent_id,
+        }
+    context_errors = validate_evidence_context(
+        db, project.id, payload.phase_number, phase_key, payload.payload,
+        implementers=implementers, trusted_identity=trusted_identity,
+        repository_state=repo_state if repo_state.get("configured") else None,
+    )
     row = record_evidence(
         db, project_id=project.id, phase_number=payload.phase_number,
         phase_key=phase_key, payload=payload.payload,
         created_by=(principal.email or principal.id) if principal else "system",
+        implementers=implementers,
+        extra_errors=list(repository_errors) + list(context_errors),
     )
+    actor_type, actor_id = principal.actor() if principal is not None else ("system", None)
     audit(db, "project.evidence_recorded", entity_type="project", entity_id=project.id,
-          actor_type="human" if (principal and principal.is_ceo) else "system",
-          actor_id=(principal.email or principal.id) if principal else None,
+          actor_type=actor_type, actor_id=actor_id,
           before=None, after={"evidence_id": row.id, "phase_number": row.phase_number,
                               "valid": bool(row.valid),
-                              "validation_errors": row.validation_errors or []}, commit=True)
+                              "validation_errors": row.validation_errors or [],
+                              "repository_errors": repository_errors}, commit=True)
+    if isinstance(payload.payload, dict) and payload.payload.get("repository") is not None:
+        record_repository_audit(
+            db, project, identity=repo_state["identity"],
+            phase_number=payload.phase_number,
+            actor_type=actor_type, actor_id=actor_id,
+            events=["repository.evidence_claimed"],
+            extra={"evidence_valid": bool(row.valid),
+                   "evidence_errors": list(row.validation_errors or [])[:10],
+                   "operation": "evidence"},
+            dedupe=False,
+        )
     return evidence_public(row)
 
 
@@ -678,6 +712,13 @@ def start_phase(project_id: str, phase_number: int, db: Session = Depends(get_db
                                          "tasks_created": len(tasks_created)}, commit=True)
     audit(db, "phase.started", entity_type="project", entity_id=project.id, commit=True,
           after={"phase_number": phase_number, "phase_key": stage.key, "commit_sha": commit_sha})
+    from ..repository import record_repository_audit, repository_context
+    repo_ctx = repository_context(db, project)
+    record_repository_audit(
+        db, project, identity=repo_ctx["identity"], phase_number=phase_number,
+        events=["repository.verification_started"],
+        extra={"operation": "phase_start"}, dedupe=False,
+    )
     return {
         "project_id": project.id,
         "phase_number": phase_number,
@@ -692,7 +733,8 @@ def start_phase(project_id: str, phase_number: int, db: Session = Depends(get_db
 
 
 @router.post("/{project_id}/phases/{phase_number}/complete")
-def complete_phase(project_id: str, phase_number: int, db: Session = Depends(get_db)):
+def complete_phase(project_id: str, phase_number: int, request: Request,
+                   db: Session = Depends(get_db)):
     """Mark a phase complete. Does NOT automatically start the next phase.
 
     For the final phase this is also the only path that may complete the
@@ -728,6 +770,32 @@ def complete_phase(project_id: str, phase_number: int, db: Session = Depends(get
         if any("MISSING:" in (f or "") for f in (dlv.files_changed or [])):
             raise HTTPException(409, f"task {t.task_key} has missing deliverables")
 
+    from ..quality import quality_blockers
+    from ..repository import record_repository_audit, repository_identity
+
+    principal = getattr(request.state, "principal", None)
+    actor_type, actor_id = principal.actor() if principal is not None else ("system", None)
+    repo_identity = repository_identity(db, project)
+    blockers = quality_blockers(db, project, phase_number)
+    if blockers:
+        blocked_by_repo = any(b.startswith("repository_verification") for b in blockers)
+        if blocked_by_repo:
+            record_repository_audit(
+                db, project, identity=repo_identity, phase_number=phase_number,
+                actor_type=actor_type, actor_id=actor_id,
+                events=["phase.completion_blocked_by_repository"],
+                extra={"operation": "phase_complete", "completion_blocked": True,
+                       "blockers": blockers[:10]},
+                dedupe=True,
+            )
+        audit(db, "phase.completion_blocked", entity_type="project", entity_id=project.id,
+              actor_type=actor_type, actor_id=actor_id,
+              after={"phase_number": phase_number, "phase_key": stage.key,
+                     "blocked_by_repository": blocked_by_repo,
+                     "repository_status": repo_identity.get("status"),
+                     "blockers": blockers[:10]}, commit=True)
+        raise HTTPException(409, "phase cannot complete: " + "; ".join(blockers[:5]))
+
     started = _latest_phase_activity(db, project.id, "phase.started")
     pinned_sha = started.commit_sha if started else None
     pinned_paths = (started.details or {}).get("document_paths", []) if started else []
@@ -750,9 +818,23 @@ def complete_phase(project_id: str, phase_number: int, db: Session = Depends(get
                                          "commit_sha": pinned_sha}, commit=True)
     audit(db, "phase.completed", entity_type="project", entity_id=project.id, commit=True,
           after={"phase_number": phase_number, "phase_key": stage.key, "commit_sha": pinned_sha})
+    permitted_identity = repository_identity(db, project)
+    record_repository_audit(
+        db, project, identity=permitted_identity, phase_number=phase_number,
+        actor_type=actor_type, actor_id=actor_id,
+        events=["phase.completion_permitted"],
+        extra={"operation": "phase_complete", "completion_blocked": False},
+        dedupe=False,
+    )
+    audit(db, "phase.completion_permitted", entity_type="project", entity_id=project.id,
+          actor_type=actor_type, actor_id=actor_id,
+          after={"phase_number": phase_number, "phase_key": stage.key,
+                 "commit_sha": pinned_sha, "repository_status": permitted_identity.get("status")},
+          commit=True)
     if is_final:
         from ..orchestrator.service import _complete_project
         _complete_project(db, project)
+    repo_identity = repository_identity(db, project)
     return {
         "project_id": project.id,
         "phase_number": phase_number,
@@ -760,6 +842,183 @@ def complete_phase(project_id: str, phase_number: int, db: Session = Depends(get
         "label": stage.label,
         "status": project.status,
         "commit_sha": pinned_sha,
+        "repository_verification": {
+            "status": repo_identity["status"],
+            "branch": repo_identity.get("current_branch") or repo_identity.get("configured_branch"),
+            "head_sha": repo_identity.get("head_sha"),
+            "pinned_commit_sha": repo_identity.get("pinned_commit_sha"),
+            "stale": repo_identity.get("stale"),
+        },
         "completed_at": now_ms(),
         "next_action": "project_completed" if is_final else "start_next_phase_manually",
     }
+
+
+@router.get("/{project_id}/phases/{phase_number}/completion-report")
+def phase_completion_report(project_id: str, phase_number: int, db: Session = Depends(get_db)):
+    """Return a structured completion report for a phase.
+
+    Aggregates objectives, tasks, agents, files, tests, security findings,
+    limits, deliverables, and status from the phase's tasks, deliverables
+    and completion evidence.  Does not mutate state.
+    """
+    project = db.query(Project).filter_by(id=project_id).first()
+    if not project:
+        raise HTTPException(404, "project not found")
+    if phase_number < 1 or phase_number > len(STAGES):
+        raise HTTPException(400, f"phase_number must be 1..{len(STAGES)}")
+    stage = STAGES[phase_number - 1]
+
+    started = _latest_phase_activity(db, project_id, "phase.started")
+    completed = _latest_phase_activity(db, project_id, "phase.completed")
+    phase_started = started if (started and (started.details or {}).get("phase_key") == stage.key) else None
+    phase_completed = completed if (completed and (completed.details or {}).get("phase_key") == stage.key) else None
+
+    tasks = stage_tasks(db, project.id, stage.key)
+    agents: list[str] = []
+    files_changed: list[str] = []
+    deliverables_list: list[dict] = []
+    for t in tasks:
+        if t.assigned_agent_id and t.assigned_agent_id not in agents:
+            agents.append(t.assigned_agent_id)
+        dlv = db.query(TaskDeliverable).filter_by(task_id=t.id).first()
+        if dlv:
+            deliverables_list.append({
+                "task_key": t.task_key,
+                "kind": dlv.kind,
+                "title": dlv.title,
+                "files_changed": dlv.files_changed or [],
+                "summary": dlv.summary,
+            })
+            for f in (dlv.files_changed or []):
+                if f and f not in files_changed:
+                    files_changed.append(f)
+
+    from ..models import CompletionEvidence
+    from ..evidence import evidence_public
+    ev_rows = (db.query(CompletionEvidence)
+               .filter_by(project_id=project_id, phase_number=phase_number)
+               .order_by(CompletionEvidence.created_at.desc()).all())
+    valid_evidence = next((e for e in ev_rows if e.valid), None)
+
+    tests_info = None
+    security_findings = None
+    limits: list[str] = []
+    if valid_evidence and isinstance(valid_evidence.payload, dict):
+        tests_info = valid_evidence.payload.get("test_report")
+        security_findings = valid_evidence.payload.get("security_findings")
+        limits = valid_evidence.payload.get("residual_known_limitations") or []
+
+    from ..repository import repository_verification
+    repo_info = repository_verification(db, project, phase_number)
+    return {
+        "project_id": project.id,
+        "phase_number": phase_number,
+        "phase_key": stage.key,
+        "label": stage.label,
+        "status": project.status,
+        "started_at": phase_started.created_at if phase_started else None,
+        "completed_at": phase_completed.created_at if phase_completed else None,
+        "commit_sha": (phase_started.commit_sha if phase_started else None),
+        "repository": repo_info["repository"],
+        "repository_changes": repo_info["changes"],
+        "repository_deliverables": repo_info["deliverables"],
+        "tasks": [
+            {"task_key": t.task_key, "title": t.title, "status": t.status,
+             "agent": t.assigned_agent_id, "phase": t.phase}
+            for t in tasks
+        ],
+        "agents": agents,
+        "files": files_changed,
+        "tests": tests_info,
+        "security_findings": security_findings,
+        "limits": limits,
+        "deliverables": deliverables_list,
+        "evidence_id": valid_evidence.id if valid_evidence else None,
+        "evidence_valid": bool(valid_evidence),
+    }
+
+
+@router.get("/{project_id}/repository/verification")
+def project_repository_verification(project_id: str, request: Request,
+                                    phase_number: Optional[int] = None,
+                                    db: Session = Depends(get_db)):
+    """Read-only repository-backed verification snapshot for a project/phase.
+
+    Reports repository identity, branch, pinned/head commit, stale context,
+    actual Git changes, deliverable verification, requirement traceability and
+    quality gate eligibility.  Never mutates repository state.
+    """
+    project = db.query(Project).filter_by(id=project_id).first()
+    if not project:
+        raise HTTPException(404, "project not found")
+    if phase_number is not None and (phase_number < 1 or phase_number > len(STAGES)):
+        raise HTTPException(400, f"phase_number must be 1..{len(STAGES)}")
+    from ..quality import evaluate_quality_gates, gate_passed
+    from ..repository import record_repository_audit, repository_verification
+
+    snapshot = repository_verification(db, project, phase_number)
+    effective_phase = phase_number or snapshot.get("phase_number")
+    gates = evaluate_quality_gates(db, project, effective_phase) if effective_phase else []
+    snapshot["quality_gates"] = gates
+    snapshot["completion_eligible"] = bool(effective_phase) and all(
+        gate_passed(gate) for gate in gates
+    )
+    snapshot["status"] = snapshot["repository"]["status"]
+    # Persistent audit on state change only; repeated polling does not add rows.
+    # The operation itself remains read-only for repository and project state.
+    principal = getattr(getattr(request, "state", None), "principal", None)
+    actor_type, actor_id = principal.actor() if principal is not None else ("system", None)
+    record_repository_audit(
+        db, project, identity=snapshot["repository"],
+        phase_number=effective_phase, actor_type=actor_type, actor_id=actor_id,
+        snapshot=snapshot, extra={"operation": "verification_read"}, dedupe=True,
+    )
+    return snapshot
+
+
+@router.get("/{project_id}/phases/{phase_number}/quality-gates")
+def phase_quality_gates(project_id: str, phase_number: int, db: Session = Depends(get_db)):
+    """Machine-checkable quality gates for one phase (read-only)."""
+    project = db.query(Project).filter_by(id=project_id).first()
+    if not project:
+        raise HTTPException(404, "project not found")
+    if phase_number < 1 or phase_number > len(STAGES):
+        raise HTTPException(400, f"phase_number must be 1..{len(STAGES)}")
+    from ..quality import evaluate_quality_gates, gate_passed
+
+    gates = evaluate_quality_gates(db, project, phase_number)
+    return {
+        "project_id": project.id,
+        "phase_number": phase_number,
+        "phase_key": STAGES[phase_number - 1].key,
+        "ok": all(gate_passed(g) for g in gates),
+        "gates": gates,
+    }
+
+
+@router.get("/{project_id}/phase-history")
+def phase_history(project_id: str, db: Session = Depends(get_db)):
+    """Return the phase start/completion history for a project.
+
+    Reads from the GitHubActivity log (phase.started, phase.completed).
+    Does not mutate state.
+    """
+    project = db.query(Project).filter_by(id=project_id).first()
+    if not project:
+        raise HTTPException(404, "project not found")
+    rows = (db.query(GitHubActivity)
+            .filter(GitHubActivity.project_id == project_id,
+                    GitHubActivity.event_type.in_(["phase.started", "phase.completed"]))
+            .order_by(GitHubActivity.created_at.asc()).all())
+    return [
+        {
+            "event_type": r.event_type,
+            "phase_number": (r.details or {}).get("phase_number"),
+            "phase_key": (r.details or {}).get("phase_key"),
+            "commit_sha": r.commit_sha,
+            "created_at": r.created_at,
+            "details": r.details,
+        }
+        for r in rows
+    ]

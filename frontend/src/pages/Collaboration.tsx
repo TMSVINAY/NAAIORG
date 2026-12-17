@@ -11,8 +11,8 @@ import {
 import { useLive } from "../lib/queries";
 import { fmtDuration, fmtTime } from "../lib/utils";
 import {
-  Badge, Button, Card, CardHeader, DataTable, EmptyState, ErrorState, FilterDropdown, LoadingState,
-  Modal, PageHeader, SearchBar, Stat, StatusBadge, Tabs,
+  Badge, Button, Card, CardHeader, DataTable, Drawer, EmptyState, ErrorState, FilterDropdown, KV,
+  LoadingState, Modal, PageHeader, SearchBar, Stat, StatusBadge, Tabs,
 } from "../components/ui";
 import { DecisionCard } from "../components/cards";
 import { TaskDrawer } from "../components/TaskDrawer";
@@ -111,6 +111,7 @@ export function DecisionCentre() {
   const [status, setStatus] = useState("");
   const [tab, setTab] = useState("questions");
   const [resolving, setResolving] = useState(false);
+  const [selectedDecision, setSelectedDecision] = useState<any>(null);
 
   const params: Record<string, string> = {};
   if (projectId) params.project_id = projectId;
@@ -277,17 +278,96 @@ export function DecisionCentre() {
 
       {tab === "history" ? (
         <Card>
-          <DataTable rows={history} rowKey={(d: any) => d.id} pageSize={15}
+          <CardHeader eyebrow="Autonomous decision record" title="Decision history"
+            subtitle="Click a decision to inspect its reasoning, impact and recorded evidence. Decisions are made by the AI executive team; no human approvals are pending." />
+          <DataTable rows={history} rowKey={(d: any) => d.id} pageSize={15} onRow={setSelectedDecision}
             empty={<EmptyState title="No decision history" />}
             columns={[
               { key: "seq", label: "#", render: (d: any) => <span className="font-mono text-[10px] text-faint">#{d.seq}</span> },
-              { key: "title", label: "Decision", render: (d: any) => (<><strong className="text-[11.5px]">{d.title}</strong>{d.selected_decision ? <div className="mt-0.5 text-[10.5px] text-muted">{d.selected_decision}</div> : null}</>) },
-              { key: "kind", label: "Category", render: (d: any) => <Badge>{d.kind}</Badge> },
+              { key: "title", label: "Decision", get: (d: any) => d.title, render: (d: any) => (
+                <div className="min-w-0 max-w-[260px]">
+                  <strong className="text-[11.5px]">{d.title}</strong>
+                  {d.selected_decision ? <div className="mt-0.5 line-clamp-1 text-[10.5px] text-muted">{d.selected_decision}</div> : null}
+                </div>
+              ) },
+              { key: "kind", label: "Category", get: (d: any) => d.kind, render: (d: any) => <Badge>{d.kind}</Badge> },
+              { key: "decided_by", label: "Owner", get: (d: any) => d.decided_by, render: (d: any) => d.decided_by || "—" },
+              { key: "project_id", label: "Project", className: "hidden lg:table-cell", get: (d: any) => d.project_id,
+                render: (d: any) => {
+                  const project = (projects.data || []).find((p: any) => p.id === d.project_id);
+                  return project ? <Link to={`/projects/${project.id}`} className="text-[11px] text-sky hover:underline">{project.name}</Link> : <span className="text-[10.5px] text-faint">—</span>;
+                } },
+              { key: "source_task_id", label: "Related task", className: "hidden xl:table-cell",
+                render: (d: any) => <span className="font-mono text-[10px]">{d.source_task_id || "—"}</span> },
               { key: "status", label: "Status", render: (d: any) => <StatusBadge status={d.status} /> },
-              { key: "decided_by", label: "Decided by", render: (d: any) => d.decided_by || "—" },
-              { key: "decided_at", label: "When", get: (d: any) => d.decided_at, render: (d: any) => <span className="whitespace-nowrap text-[10.5px] text-muted">{fmtTime(d.decided_at)}</span> },
+              { key: "rationale", label: "Reasoning", className: "hidden min-[1500px]:table-cell",
+                render: (d: any) => <span className="line-clamp-2 block max-w-[240px] text-[10.5px] text-muted">{d.rationale || d.body || "—"}</span> },
+              { key: "impact", label: "Impact", className: "hidden min-[1250px]:table-cell",
+                render: (d: any) => {
+                  const impact = typeof d.impact === "string" ? d.impact : d.impact ? JSON.stringify(d.impact) : d.risk_assessment ? JSON.stringify(d.risk_assessment) : "—";
+                  return <span className="line-clamp-2 block max-w-[180px] text-[10.5px] text-muted">{impact}</span>;
+                } },
+              { key: "decided_at", label: "Timestamp", get: (d: any) => d.decided_at || d.created_at,
+                render: (d: any) => <span className="whitespace-nowrap text-[10.5px] text-muted">{fmtTime(d.decided_at || d.created_at)}</span> },
             ]} />
         </Card>
+      ) : null}
+
+      {selectedDecision ? (
+        <Drawer title={selectedDecision.title || "Decision"}
+          subtitle={<span className="flex flex-wrap items-center gap-1.5"><Badge>{selectedDecision.kind || "decision"}</Badge><StatusBadge status={selectedDecision.status || "recorded"} /></span>}
+          onClose={() => setSelectedDecision(null)} width="640px">
+          <div className="space-y-5">
+            <KV columns={2} rows={[
+              ["Decision ID", <span className="font-mono text-[10.5px]">{selectedDecision.id}</span>],
+              ["Category", selectedDecision.kind || "—"],
+              ["Owner", selectedDecision.decided_by || "—"],
+              ["Status", <StatusBadge status={selectedDecision.status || "recorded"} />],
+              ["Related project", selectedDecision.project_id ? (
+                <Link to={`/projects/${selectedDecision.project_id}`} className="text-sky hover:underline" onClick={() => setSelectedDecision(null)}>
+                  {(projects.data || []).find((p: any) => p.id === selectedDecision.project_id)?.name || selectedDecision.project_id}
+                </Link>
+              ) : "—"],
+              ["Related task", selectedDecision.source_task_id || "—"],
+              ["Lifecycle phase", selectedDecision.phase || "—"],
+              ["Decision owner / role", selectedDecision.decided_by_role || selectedDecision.authority || "AI executive team"],
+              ["Impact", typeof selectedDecision.impact === "string" ? selectedDecision.impact : selectedDecision.impact ? JSON.stringify(selectedDecision.impact) : "—"],
+              ["Confidence", selectedDecision.confidence != null ? `${Math.round(Number(selectedDecision.confidence) * (Number(selectedDecision.confidence) <= 1 ? 100 : 1))}%` : "—"],
+              ["Decided at", fmtTime(selectedDecision.decided_at || selectedDecision.created_at)],
+              ["Created at", fmtTime(selectedDecision.created_at)],
+            ]} />
+            {selectedDecision.selected_decision ? (
+              <div>
+                <div className="eyebrow mb-1">Selected decision</div>
+                <p className="m-0 text-[12px] font-medium leading-relaxed">{selectedDecision.selected_decision}</p>
+              </div>
+            ) : null}
+            <div>
+              <div className="eyebrow mb-1">Reasoning summary</div>
+              <p className="m-0 whitespace-pre-wrap text-[11.5px] leading-relaxed text-muted">{selectedDecision.rationale || selectedDecision.body || "No reasoning summary recorded."}</p>
+            </div>
+            {selectedDecision.instructions ? (
+              <div>
+                <div className="eyebrow mb-1">Instructions</div>
+                <p className="m-0 whitespace-pre-wrap text-[11.5px] leading-relaxed text-muted">{selectedDecision.instructions}</p>
+              </div>
+            ) : null}
+            <div>
+              <div className="eyebrow mb-2">Evidence and recorded context</div>
+              <pre className="doc-view max-h-[320px]">{JSON.stringify({
+                rationale: selectedDecision.rationale,
+                alternatives: selectedDecision.alternatives,
+                risk_assessment: selectedDecision.risk_assessment,
+                impact: selectedDecision.impact,
+                confidence: selectedDecision.confidence,
+                evidence: selectedDecision.evidence ?? selectedDecision.payload ?? null,
+                project_id: selectedDecision.project_id,
+                source_task_id: selectedDecision.source_task_id,
+                phase: selectedDecision.phase,
+              }, null, 2)}</pre>
+            </div>
+          </div>
+        </Drawer>
       ) : null}
     </div>
   );
